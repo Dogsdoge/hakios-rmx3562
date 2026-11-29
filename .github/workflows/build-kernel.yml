@@ -30,8 +30,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm gawk flex bison libfl-dev m4 perl python3 \
-            autoconf automake pkg-config uuid-dev libncurses-dev libtinfo6 \
-            libssl-dev xz-utils curl git make gcc g++ ccache rsync ca-certificates
+            autoconf automake libtool libtool-bin pkg-config uuid-dev libncurses-dev libtinfo6 \
+            libssl-dev libxml2-dev libz3-dev libgnutls28-dev xz-utils curl git make gcc g++ \
+            ccache rsync ca-certificates perl zip fakeroot
           sudo update-alternatives --set awk /usr/bin/gawk
           clang --version | head -1
 
@@ -78,7 +79,13 @@ jobs:
           export LD_LIBRARY_PATH="$THEOS/toolchain/linux/iphone/lib:${LD_LIBRARY_PATH:-}"
           export CFLAGS="-O2 -w -std=gnu11"
           if [ ! -d xnu-src/xnu-8796.121.2 ]; then ./xnu/apply.sh; fi
-          if [ ! -x xnu-deps/host/bin/ld64 ]; then ./xnu-deps/setup.sh; fi
+          if [ ! -x xnu-deps/host/bin/ld64 ]; then
+            if ! ./xnu-deps/setup.sh; then
+              echo "=== xnu-deps logs ==="
+              for f in xnu-deps/*.log; do echo "--- $f"; tail -n 120 "$f"; done
+              exit 1
+            fi
+          fi
           ls -l xnu-deps/host/bin/ld64 xnu-deps/sdk/iPhoneOS16.5.xnu.sdk/usr/include >/dev/null
 
       - name: Configure
@@ -106,6 +113,7 @@ jobs:
             hakios-kernel
             build.log
             xnu-build.log
+            xnu-deps/*.log
             .config
           if-no-files-found: warn
           retention-days: 30
