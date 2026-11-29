@@ -934,6 +934,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	 * pictures the panel shows, it shows the kernel's.
 	 */
 	{
+		const uint32_t geometry = ((uint32_t) vinfo.v_height << 12) | ((uint32_t) vinfo.v_width / 2);
 		const uint32_t fb = (uint32_t) vinfo.v_baseaddr;
 		const uint64_t span = (uint64_t) vinfo.v_rowbytes * vinfo.v_height;
 		uint32_t other = 0;
