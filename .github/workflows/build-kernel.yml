@@ -1,0 +1,111 @@
+name: build-kernel
+
+# XNU 8796.121.2 (Darwin 22.5 / iOS 16.5) for the MT6895, built on Linux.
+# Base: Swaggyxren/hackios-lh8n @ mtk (the exact Makefile blob lizi600jin/hakios-xaga
+# patches), with lizi's xaga tree + RMX3562 changes applied. See README-RMX3562.md.
+
+on:
+  push:
+    branches: [rmxtest, main, mtk]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      THEOS: ${{ github.workspace }}/.theos
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gawk flex bison libfl-dev m4 perl python3 \
+            autoconf automake pkg-config uuid-dev libncurses-dev libtinfo6 \
+            libssl-dev xz-utils curl git make gcc g++ ccache rsync ca-certificates
+          sudo update-alternatives --set awk /usr/bin/gawk
+          clang --version | head -1
+
+      - name: Theos toolchain + iPhoneOS 16.5 SDK (cached)
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: .theos
+          key: theos-linux-iphoneos16.5-v1
+
+      - name: Theos if the cache missed
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          curl -fsSL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz \
+            | tar -xJf - -C "$THEOS/toolchain/"
+          BIN="$THEOS/toolchain/linux/iphone/bin"
+          for t in ld nm otool strip lipo libtool nmedit ctf_insert codesign_allocate install_name_tool dsymutil; do
+            if [ ! -x "$BIN/$t" ]; then
+              cand=$(ls "$BIN"/*-"$t" 2>/dev/null | head -1 || true)
+              [ -n "$cand" ] && ln -sf "$(basename "$cand")" "$BIN/$t"
+            fi
+          done
+          ls "$BIN" | tr '\n' ' '; echo
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
+          git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
+          cp -a /tmp/theos-sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          test -d "$THEOS/sdks/iPhoneOS16.5.sdk/usr/include"
+
+      - name: XNU source + deps (cached)
+        id: xnu-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            xnu-src
+            xnu-deps
+          key: xnu-8796.121.2-linux-v1
+
+      - name: Apply XNU and build the host dependencies
+        run: |
+          set -euo pipefail
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$PATH"
+          export LD_LIBRARY_PATH="$THEOS/toolchain/linux/iphone/lib:${LD_LIBRARY_PATH:-}"
+          export CFLAGS="-O2 -w -std=gnu11"
+          if [ ! -d xnu-src/xnu-8796.121.2 ]; then ./xnu/apply.sh; fi
+          if [ ! -x xnu-deps/host/bin/ld64 ]; then ./xnu-deps/setup.sh; fi
+          ls -l xnu-deps/host/bin/ld64 xnu-deps/sdk/iPhoneOS16.5.xnu.sdk/usr/include >/dev/null
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          make xaga_defconfig
+          grep -E '^CONFIG_HAKIOS_(MT6895|MTK6895|MALI610|NVT)' .config || true
+
+      - name: Build the kernel
+        run: |
+          set -euo pipefail
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$PATH"
+          export LD_LIBRARY_PATH="$THEOS/toolchain/linux/iphone/lib:${LD_LIBRARY_PATH:-}"
+          source ./xnu-env.sh
+          make kernel DEVICE=xaga JOBS=$(nproc) 2>&1 | tee build.log
+          file hakios-kernel
+          ls -l hakios-kernel
+
+      - name: Collect
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hakios-kernel
+          path: |
+            hakios-kernel
+            build.log
+            xnu-build.log
+            .config
+          if-no-files-found: warn
+          retention-days: 30

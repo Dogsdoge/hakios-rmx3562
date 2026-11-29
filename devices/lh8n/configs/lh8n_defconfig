@@ -1,0 +1,5 @@
+# HakiOS defconfig for Tecno Pova 5 Pro 5G (LH8n, MT6833)
+#include common_defconfig
+#include mt6833.config
+CONFIG_DEVICE="lh8n"
+CONFIG_HAKIOS_BATTERY=y
