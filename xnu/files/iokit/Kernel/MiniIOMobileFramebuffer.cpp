@@ -630,6 +630,75 @@ displayKick(void)
 	}
 }
 
+/*
+ * RMX3562: the display's SMI goes through the "common disp iommu" banks at 0x1e803000
+ * ..0x1e806000. The SError at the first frame has the shape of a page-table walk
+ * abort, so read each bank's page table and say what the two buffers translate to.
+ * ARMv7s short descriptors (the mtk_iommu driver's arm_v7s cfg): TTBR at 0x000, mask
+ * 31:7; L1 index iova[31:20], section or coarse table; L2 index iova[19:12]; small or
+ * large page. Anything that does not decode says so.
+ */
+static void
+iommuWalk(uint32_t bank, uint32_t iova)
+{
+	vm_offset_t window = ml_io_map((vm_offset_t) bank, PAGE_SIZE);
+	uint32_t pt, ctrl, st0, st1, l1e = 0, l2e = 0;
+	vm_offset_t table;
+	uint32_t pa = 0;
+	const char * what = "not mapped";
+
+	if (window == 0) {
+		IOLog("MiniIOMobileFramebuffer: iommu %#x cannot be mapped\n", bank);
+		return;
+	}
+	pt = ((volatile uint32_t *) window)[0x000 / 4] & 0xffffff80u;
+	ctrl = ((volatile uint32_t *) window)[0x110 / 4];
+	st0 = ((volatile uint32_t *) window)[0x130 / 4];
+	st1 = ((volatile uint32_t *) window)[0x134 / 4];
+	if (pt != 0) {
+		uint32_t off = ((iova >> 20) & 0xfffu) * 4;
+
+		table = ml_io_map((vm_offset_t) ((pt + off) & ~0xfffu), PAGE_SIZE);
+		if (table != 0) {
+			l1e = ((volatile uint32_t *) table)[(off & 0xfffu) / 4];
+			if ((l1e & 3u) == 2u) {
+				pa = (l1e & 0xfff00000u) | (iova & 0xfffffu);
+				what = "section";
+			} else if ((l1e & 3u) == 1u) {
+				uint32_t l2 = l1e & ~0x3ffu;
+				uint32_t l2off = ((iova >> 12) & 0xffu) * 4;
+
+				table = ml_io_map((vm_offset_t) ((l2 + l2off) & ~0xfffu), PAGE_SIZE);
+				if (table != 0) {
+					l2e = ((volatile uint32_t *) table)[(l2off & 0xfffu) / 4];
+					if ((l2e & 3u) == 2u) {
+						pa = (l2e & 0xfffff000u) | (iova & 0xfffu);
+						what = "4K page";
+					} else if ((l2e & 3u) == 1u) {
+						pa = (l2e & 0xffff0000u) | (iova & 0xffffu);
+						what = "64K page";
+					}
+				}
+			}
+		}
+	}
+	IOLog("MiniIOMobileFramebuffer: iommu %#x ctrl %#x st %#x/%#x pt %#x iova %#x "
+	    "l1e %#x l2e %#x -> %s %#x\n", bank, ctrl, st0, st1, pt, iova, l1e, l2e, what, pa);
+}
+
+static void
+dispIommuDump(void)
+{
+	static const uint32_t banks[] = { 0x1e803000, 0x1e804000, 0x1e805000, 0x1e806000 };
+	static const uint32_t iovas[] = { 0xfe1af000, 0xfebc7000 };
+
+	for (size_t b = 0; b < sizeof(banks) / sizeof(banks[0]); b++) {
+		for (size_t i = 0; i < sizeof(iovas) / sizeof(iovas[0]); i++) {
+			iommuWalk(banks[b], iovas[i]);
+		}
+	}
+}
+
 void
 IOMobileFramebuffer::dispDump(void)
 {
@@ -1163,6 +1232,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	flipStart();
 	dispDump();
+	dispIommuDump();
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
