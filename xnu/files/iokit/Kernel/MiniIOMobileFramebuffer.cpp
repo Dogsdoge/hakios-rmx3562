@@ -606,6 +606,16 @@ displayKick(void)
 	sof = mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4];
 	mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4] = sof & ~0x20u;
 	__builtin_arm_dsb(0xf);
+	{
+		static unsigned first;
+
+		if (first == 0) {
+			first = 1;
+			IOLog("MiniIOMobileFramebuffer: kick: mutex0 en %#x sof %#x -> %#x, dsi intsta %#x\n",
+			    mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4], sof,
+			    mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4], mutex[0x3c]);
+		}
+	}
 }
 
 void
@@ -697,7 +707,7 @@ IOMobileFramebuffer::dispDump(void)
 bool
 IOMobileFramebuffer::ovlPointAt(uint64_t target)
 {
-	const uint32_t geometry = ((uint32_t) vinfo.v_height << 12) | ((uint32_t) vinfo.v_width / 2); /* rows over one DSC slice */
+	const uint32_t geometry = ((uint32_t) vinfo.v_height << 16) | ((uint32_t) vinfo.v_width / 2); /* rows over one DSC slice */
 	uint32_t lowest = 0;
 	int64_t delta;
 
@@ -869,7 +879,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	{
 		uint64_t scanned = 0;
 		uint32_t scanned_pitch = 0;
-		const uint32_t geometry = ((uint32_t) vinfo.v_height << 12) | ((uint32_t) vinfo.v_width / 2); /* rows over one DSC slice */
+		const uint32_t geometry = ((uint32_t) vinfo.v_height << 16) | ((uint32_t) vinfo.v_width / 2); /* rows over one DSC slice */
 
 		for (size_t i = 0; i < sizeof(gOvlBlocks) / sizeof(gOvlBlocks[0]); i++) {
 			vm_offset_t window = ml_io_map((vm_offset_t) gOvlBlocks[i].base, PAGE_SIZE);
@@ -934,7 +944,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	 * pictures the panel shows, it shows the kernel's.
 	 */
 	{
-		const uint32_t geometry = ((uint32_t) vinfo.v_height << 12) | ((uint32_t) vinfo.v_width / 2);
+		const uint32_t geometry = ((uint32_t) vinfo.v_height << 16) | ((uint32_t) vinfo.v_width / 2);
 		const uint32_t fb = (uint32_t) vinfo.v_baseaddr;
 		const uint64_t span = (uint64_t) vinfo.v_rowbytes * vinfo.v_height;
 		uint32_t other = 0;
