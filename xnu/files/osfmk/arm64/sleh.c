@@ -389,10 +389,13 @@ is_parity_error(fault_status_t status)
 
 
 __dead2 __unused
+extern void hakios_serror_dump(void);
+
 static void
 arm64_implementation_specific_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
 {
-#pragma unused (state, esr, far)
+#pragma unused (state)
+	hakios_serror_dump();
 	panic_plain("Unhandled implementation specific error: esr=%#010x far=%#018lx\n",
 	    esr, (unsigned long) far);
 }

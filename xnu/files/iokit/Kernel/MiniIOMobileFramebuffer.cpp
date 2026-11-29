@@ -593,12 +593,38 @@ static TUNABLE(uint32_t, gScanMove, "fb_move", 1);
 
 /* RMX3562: the two pictures LK leaves live, as a double buffer (see start()). */
 static volatile uint32_t * gRmxAddr[16];
+static volatile uint32_t * gRmxPitchReg[16];
 static uint32_t             gRmxSlice[16];
 static unsigned             gRmxLayers;
 static bool                 gRmxFlip;
 static unsigned             gRmxFront, gRmxBack;
 static uint8_t *            gRmxVA[2];
 static uint32_t             gRmxPA[2];
+static uint32_t             gRmxPitch[2];      /* each buffer keeps its own row pitch */
+
+/* the four display IOMMU banks, mapped once so the SError handler can read them */
+static const uint32_t       gIoMmuBanks[4] = { 0x1e803000, 0x1e804000, 0x1e805000, 0x1e806000 };
+static volatile uint32_t *  gIoMmu[4];
+
+extern "C" void
+hakios_serror_dump(void)
+{
+	printf("MiniIOMobileFramebuffer: SError: front %u/%#x va %p pitch %u, back %u/%#x va %p pitch %u\n",
+	    gRmxFront, gRmxPA[0], gRmxVA[0], gRmxPitch[0],
+	    gRmxBack, gRmxPA[1], gRmxVA[1], gRmxPitch[1]);
+	for (unsigned i = 0; i < 4; i++) {
+		volatile uint32_t * b = gIoMmu[i];
+
+		if (b == NULL) {
+			printf("MiniIOMobileFramebuffer: SError: iommu %#x not mapped\n", gIoMmuBanks[i]);
+			continue;
+		}
+		printf("MiniIOMobileFramebuffer: SError: iommu %#x st %#x/%#x tbwalk %#x "
+		    "f0 %#x pa0 %#x f1 %#x pa1 %#x id0 %#x id1 %#x\n", gIoMmuBanks[i],
+		    b[0x130 / 4], b[0x134 / 4], b[0x138 / 4], b[0x13c / 4], b[0x140 / 4],
+		    b[0x144 / 4], b[0x148 / 4], b[0x150 / 4], b[0x154 / 4]);
+	}
+}
 
 static void
 displayKick(void)
@@ -693,6 +719,7 @@ dispIommuDump(void)
 	static const uint32_t iovas[] = { 0xfe1af000, 0xfebc7000 };
 
 	for (size_t b = 0; b < sizeof(banks) / sizeof(banks[0]); b++) {
+		gIoMmu[b] = (volatile uint32_t *) ml_io_map((vm_offset_t) banks[b], PAGE_SIZE);
 		for (size_t i = 0; i < sizeof(iovas) / sizeof(iovas[0]); i++) {
 			iommuWalk(banks[b], iovas[i]);
 		}
@@ -1092,11 +1119,19 @@ IOMobileFramebuffer::start(IOService * provider)
 					if (addr < DISP_CARVE_LO || addr >= DISP_CARVE_HI) {
 						continue;
 					}
+					uint32_t native = ((volatile uint32_t *) window)[(at + 0x14) / 4] & 0xffffu;
+
 					slice = (addr >= fb && (uint64_t) addr < (uint64_t) fb + span) ? addr - fb : addr - other;
+					if (addr < fb || (uint64_t) addr >= (uint64_t) fb + span) {
+						if (gRmxPitch[1] == 0) {
+							gRmxPitch[1] = native;
+						}
+					}
 					((volatile uint32_t *) window)[(0x0f40 + 0x20 * layer) / 4] = fb + slice;
 					((volatile uint32_t *) window)[(at + 0x14) / 4] = vinfo.v_rowbytes;
 					if (gRmxLayers < sizeof(gRmxAddr) / sizeof(gRmxAddr[0])) {
 						gRmxAddr[gRmxLayers] = (volatile uint32_t *) window + (0x0f40 + 0x20 * layer) / 4;
+						gRmxPitchReg[gRmxLayers] = (volatile uint32_t *) window + (at + 0x14) / 4;
 						gRmxSlice[gRmxLayers] = slice;
 						gRmxLayers++;
 					}
@@ -1105,9 +1140,12 @@ IOMobileFramebuffer::start(IOService * provider)
 				}
 			}
 		}
+		if (gRmxPitch[1] == 0) {
+			gRmxPitch[1] = vinfo.v_rowbytes;        /* one picture only: nothing to flip */
+		}
 		if (gRmxLayers != 0) {
 			vm_offset_t back = ml_io_map_unmappable((vm_offset_t) other,
-			    (vm_size_t) (vinfo.v_rowbytes * vinfo.v_height), VM_WIMG_WCOMB);
+			    (vm_size_t) ((uint64_t) gRmxPitch[1] * vinfo.v_height), VM_WIMG_WCOMB);
 
 			if (back != 0) {
 				gRmxFlip = true;
@@ -1117,10 +1155,13 @@ IOMobileFramebuffer::start(IOService * provider)
 				gRmxPA[0] = fb;
 				gRmxVA[1] = (uint8_t *) back;
 				gRmxPA[1] = other;
+				gRmxPitch[0] = vinfo.v_rowbytes;
 				displayKick();
 				fBase = gRmxVA[1];
-				IOLog("MiniIOMobileFramebuffer: double buffer: front phys %#x / kern va %p, "
-				    "back phys %#x / mapped %p, %u layers\n", fb, gRmxVA[0], other, gRmxVA[1], gRmxLayers);
+				fRowBytes = gRmxPitch[1];
+				IOLog("MiniIOMobileFramebuffer: double buffer: front phys %#x / kern va %p pitch %u, "
+				    "back phys %#x / mapped %p pitch %u, %u layers\n", fb, gRmxVA[0], gRmxPitch[0],
+				    other, gRmxVA[1], gRmxPitch[1], gRmxLayers);
 			} else {
 				IOLog("MiniIOMobileFramebuffer: the second picture %#x could not be mapped\n", other);
 			}
@@ -2027,6 +2068,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	if (gRmxFlip) {
 		fBase = gRmxVA[gRmxBack];        /* (the picture not on the panel) */
+		fRowBytes = gRmxPitch[gRmxBack];
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
@@ -2079,6 +2121,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (gRmxFlip) {
 		for (unsigned i = 0; i < gRmxLayers; i++) {
 			*gRmxAddr[i] = gRmxPA[gRmxBack] + gRmxSlice[i];
+			*gRmxPitchReg[i] = gRmxPitch[gRmxBack];
 		}
 		{
 			unsigned t = gRmxFront;
