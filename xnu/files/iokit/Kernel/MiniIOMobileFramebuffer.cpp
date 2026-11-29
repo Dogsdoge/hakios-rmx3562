@@ -629,49 +629,54 @@ hakios_serror_dump(void)
 static void
 displayKick(void)
 {
-	static volatile uint32_t * mutex;
-	uint32_t sof;
+	static volatile uint32_t * mutex0, * mutex1, * dsi;
+	unsigned i;
 
-	if (mutex == NULL) {
-		mutex = (volatile uint32_t *) ml_io_map(DISP_MUTEX0_BASE, PAGE_SIZE);
-		if (mutex == NULL) {
-			return;
-		}
+	if (mutex0 == NULL) {
+		mutex0 = (volatile uint32_t *) ml_io_map(DISP_MUTEX0_BASE, PAGE_SIZE);
+		mutex1 = (volatile uint32_t *) ml_io_map(DISP_MUTEX0_BASE + 0x400000, PAGE_SIZE);
+		dsi = (volatile uint32_t *) ml_io_map((vm_offset_t) DISP_DSI0_BASE, PAGE_SIZE);
 	}
-	{
-		static volatile uint32_t * dsi;
-		static unsigned once;
-		uint32_t vm;
-
-		if (dsi == NULL) {
-			dsi = (volatile uint32_t *) ml_io_map((vm_offset_t) DISP_DSI0_BASE, PAGE_SIZE);
-		}
-		if (dsi != NULL) {
-			vm = dsi[0x200 / 4];
-			if ((vm & 0x21u) != 0x21u) {
-				dsi[0x200 / 4] = vm | 0x21u;     /* VM_CMD_EN | TS_VFP_EN */
-			}
-			if (once == 0) {
-				once = 1;
-				IOLog("MiniIOMobileFramebuffer: kick: dsi vm_cmd %#x -> %#x, con %#x inten %#x\n",
-				    vm, dsi[0x200 / 4], dsi[0x010 / 4], dsi[0x008 / 4]);
-			}
-		}
+	if (mutex0 == NULL || dsi == NULL) {
+		return;
 	}
-	if ((mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4] & 1u) == 0) {
-		mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4] = 1;
+	/*
+	 * The LK's own frame trigger (lk2: ddp_path.c ddp_mutex_enable +
+	 * ddp_dsi.c ddp_dsi_trigger, CMD_MODE):
+	 *
+	 *     MUTEX_CFG = 0; MUTEX_EN(mutex) = 1;          (both blocks when dual)
+	 *     wait DSI_INTSTA.DSI_BUSY == 0
+	 *     DSI_CMDQ[0] = 0x002c3909                     (DCS 0x2C write_memory_start)
+	 *     DSI_CMDQ_CON = 1 | 0x8000
+	 *     DSI_START = 0; DSI_START = 1
+	 *     wait DSI_INTSTA.DSI_BUSY == 0
+	 *
+	 * Without the 0x2C command the panel keeps the last picture the LK left in its
+	 * GRAM, which is exactly the symptom this port has had.
+	 */
+	mutex0[0x008 / 4] = 0;
+	mutex0[0x020 / 4] = 1;
+	if (mutex1 != NULL) {
+		mutex1[0x008 / 4] = 0;
+		mutex1[0x020 / 4] = 1;
 	}
-	sof = mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4];
-	mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4] = sof & ~0x20u;
+	for (i = 0; i < 200000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+	}
+	dsi[0xd00 / 4] = 0x002c3909;
+	dsi[0x060 / 4] = 1 | 0x8000;
+	dsi[0x000 / 4] = 0;
+	dsi[0x000 / 4] = 1;
+	for (i = 0; i < 200000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+	}
 	__builtin_arm_dsb(0xf);
 	{
-		static unsigned first;
+		static unsigned once;
 
-		if (first == 0) {
-			first = 1;
-			IOLog("MiniIOMobileFramebuffer: kick: mutex0 en %#x sof %#x -> %#x\n",
-			    mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4], sof,
-			    mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4]);
+		if (once == 0) {
+			once = 1;
+			IOLog("MiniIOMobileFramebuffer: kick: mutex %#x/%#x cmdq %#x size %#x start %#x intsta %#x\n",
+			    mutex0[0x020 / 4], mutex1 ? mutex1[0x020 / 4] : 0, dsi[0xd00 / 4],
+			    dsi[0x060 / 4], dsi[0x000 / 4], dsi[0x00c / 4]);
 		}
 	}
 }
