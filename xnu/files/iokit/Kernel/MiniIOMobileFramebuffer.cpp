@@ -575,6 +575,39 @@ static TUNABLE(uint32_t, gDispDump, "fb_disp", 0);
  */
 static TUNABLE(uint32_t, gScanMove, "fb_move", 1);
 
+/*
+ * RMX3562: the panel is a command-mode panel (oplus21641,tianma,ili7838a,cmd, 1080x2412,
+ * DSC single port). LK leaves the display engine configured and pushes one picture into
+ * the panel's GRAM; after that the mutex waits for a software SOF, and nothing sends a
+ * frame until one is submitted. The main DDP path is OVL1_2L -> OVL0 -> RDMA0 -> DSI0,
+ * and mutex0 is the one that starts it: MUTEX_EN0 at 0x20, and clearing SOF_WAIT (bit 5)
+ * of MUTEX_SOF0 (0x2C) submits the frame directly (mtk_drm_ddp.c:mtk_disp_mutex_submit_sof).
+ * One frame per call, and the panel leaves its self-refresh with it.
+ */
+#define DISP_MUTEX0_BASE        0x14001000ULL
+#define DISP_MUTEX0_EN          (DISP_MUTEX0_BASE + 0x20)
+#define DISP_MUTEX0_SOF         (DISP_MUTEX0_BASE + 0x2c)
+
+static void
+displayKick(void)
+{
+	static volatile uint32_t * mutex;
+	uint32_t sof;
+
+	if (mutex == NULL) {
+		mutex = (volatile uint32_t *) ml_io_map(DISP_MUTEX0_BASE, PAGE_SIZE);
+		if (mutex == NULL) {
+			return;
+		}
+	}
+	if ((mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4] & 1u) == 0) {
+		mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4] = 1;
+	}
+	sof = mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4];
+	mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4] = sof & ~0x20u;
+	__builtin_arm_dsb(0xf);
+}
+
 void
 IOMobileFramebuffer::dispDump(void)
 {
@@ -588,6 +621,17 @@ IOMobileFramebuffer::dispDump(void)
 		{ "dsi hsa_wc      ", DISP_DSI0_BASE + 0x050ULL },
 		{ "dsi hbp_wc      ", DISP_DSI0_BASE + 0x054ULL },
 		{ "dsi hfp_wc      ", DISP_DSI0_BASE + 0x058ULL },
+		{ "dsi intsta      ", DISP_DSI0_BASE + 0x00cULL },
+		{ "dsi txrx_ctrl   ", DISP_DSI0_BASE + 0x018ULL },
+		{ "dsi mode_ctrl   ", DISP_DSI0_BASE + 0x014ULL },
+		{ "dsi cmdq_size   ", DISP_DSI0_BASE + 0x060ULL },
+		{ "mutex0 en       ", DISP_MUTEX0_BASE + 0x020ULL },
+		{ "mutex0 ctl      ", DISP_MUTEX0_BASE + 0x024ULL },
+		{ "mutex0 sof      ", DISP_MUTEX0_BASE + 0x02cULL },
+		{ "rdma0 global    ", 0x14006000ULL + 0x010ULL },
+		{ "rdma0 size0     ", 0x14006000ULL + 0x014ULL },
+		{ "rdma0 size1     ", 0x14006000ULL + 0x018ULL },
+		{ "rdma0 src       ", 0x14006000ULL + 0x0f00ULL },
 	};
 	if (gDispDump == 0) {
 		return;
@@ -653,7 +697,7 @@ IOMobileFramebuffer::dispDump(void)
 bool
 IOMobileFramebuffer::ovlPointAt(uint64_t target)
 {
-	const uint32_t geometry = 0x99c021c;      /* 2460 rows over 1080 columns, as OVL4 reads */
+	const uint32_t geometry = ((uint32_t) vinfo.v_height << 12) | ((uint32_t) vinfo.v_width / 2); /* rows over one DSC slice */
 	uint32_t lowest = 0;
 	int64_t delta;
 
@@ -825,7 +869,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	{
 		uint64_t scanned = 0;
 		uint32_t scanned_pitch = 0;
-		const uint32_t geometry = 0x99c021c;      /* 2460 rows over 1080 columns, as OVL4 reads */
+		const uint32_t geometry = ((uint32_t) vinfo.v_height << 12) | ((uint32_t) vinfo.v_width / 2); /* rows over one DSC slice */
 
 		for (size_t i = 0; i < sizeof(gOvlBlocks) / sizeof(gOvlBlocks[0]); i++) {
 			vm_offset_t window = ml_io_map((vm_offset_t) gOvlBlocks[i].base, PAGE_SIZE);
@@ -875,10 +919,91 @@ IOMobileFramebuffer::start(IOService * provider)
 		/*
 		 * Nothing was found, so the engine scans where the loader said: no shift to make up.
 		 */
-		fScannedBase = DISP_LOADER_FB_PHYS;
+		fScannedBase = (uint32_t) vinfo.v_baseaddr;
 	}
 	if (fScannedPitch == 0) {
 		fScannedPitch = vinfo.v_rowbytes;
+	}
+	/*
+	 * RMX3562: LK leaves two pictures live on this panel. The one on the screen is its
+	 * logo (the OVL0/OVL1 layer 1 pair at 0xfebc7000); the kernel's framebuffer is the other
+	 * (the OVL0_2L/OVL1_2L layer 0 pair at 0xfe1af000). Both are the same 1080x2412
+	 * two-slice picture, one DSC slice per pipe. Point every live layer of the other picture
+	 * at the kernel's framebuffer, keeping its offset inside its picture (the right slice
+	 * sits 0x870 bytes in), and give it the kernel's row pitch. Then whichever of the two
+	 * pictures the panel shows, it shows the kernel's.
+	 */
+	{
+		const uint32_t fb = (uint32_t) vinfo.v_baseaddr;
+		const uint64_t span = (uint64_t) vinfo.v_rowbytes * vinfo.v_height;
+		uint32_t other = 0;
+
+		for (size_t i = 0; i < sizeof(gOvlBlocks) / sizeof(gOvlBlocks[0]); i++) {
+			vm_offset_t window = ml_io_map((vm_offset_t) gOvlBlocks[i].base, PAGE_SIZE);
+			uint32_t src;
+			unsigned layer;
+
+			if (window == 0) {
+				continue;
+			}
+			src = ((volatile uint32_t *) window)[0x02c / 4];
+			for (layer = 0; layer < 4; layer++) {
+				uint32_t at = 0x030 + 0x20 * layer, size, addr;
+
+				if ((src & (1u << layer)) == 0) {
+					continue;
+				}
+				size = ((volatile uint32_t *) window)[(at + 0x08) / 4];
+				if (size != geometry) {
+					continue;
+				}
+				addr = ((volatile uint32_t *) window)[(0x0f40 + 0x20 * layer) / 4];
+				if (addr < DISP_CARVE_LO || addr >= DISP_CARVE_HI) {
+					continue;
+				}
+				if (addr < fb || (uint64_t) addr >= (uint64_t) fb + span) {
+					if (other == 0 || addr < other) {
+						other = addr;
+					}
+				}
+			}
+		}
+		if (other != 0) {
+			for (size_t i = 0; i < sizeof(gOvlBlocks) / sizeof(gOvlBlocks[0]); i++) {
+				vm_offset_t window = ml_io_map((vm_offset_t) gOvlBlocks[i].base, PAGE_SIZE);
+				uint32_t src;
+				unsigned layer;
+
+				if (window == 0) {
+					continue;
+				}
+				src = ((volatile uint32_t *) window)[0x02c / 4];
+				for (layer = 0; layer < 4; layer++) {
+					uint32_t at = 0x030 + 0x20 * layer, size, addr, moved;
+
+					if ((src & (1u << layer)) == 0) {
+						continue;
+					}
+					size = ((volatile uint32_t *) window)[(at + 0x08) / 4];
+					if (size != geometry) {
+						continue;
+					}
+					addr = ((volatile uint32_t *) window)[(0x0f40 + 0x20 * layer) / 4];
+					if (addr < DISP_CARVE_LO || addr >= DISP_CARVE_HI) {
+						continue;
+					}
+					if (addr >= fb && (uint64_t) addr < (uint64_t) fb + span) {
+						continue;       /* already the kernel's picture */
+					}
+					moved = fb + (addr - other);
+					((volatile uint32_t *) window)[(0x0f40 + 0x20 * layer) / 4] = moved;
+					((volatile uint32_t *) window)[(at + 0x14) / 4] = vinfo.v_rowbytes;
+					IOLog("MiniIOMobileFramebuffer: %s l%u read %#x for the picture on the panel; "
+					    "now reads the kernel's %#x, pitch %u\n", gOvlBlocks[i].name, layer, addr,
+					    moved, vinfo.v_rowbytes);
+				}
+			}
+		}
 	}
 	/*
 	 * fBase stays the virtual address the loader handed over, and the engine is moved to it
@@ -897,24 +1022,24 @@ IOMobileFramebuffer::start(IOService * provider)
 	 * on the next swap says whether it took.
 	 */
 	fBase = (uint8_t *) vinfo.v_baseaddr;
-	if (gScanMove != 0 && fScannedBase != 0 && fScannedBase != DISP_LOADER_FB_PHYS) {
-		uint64_t target = (uint64_t) (uint32_t) DISP_LOADER_FB_PHYS;
+	if (gScanMove != 0 && fScannedBase != 0 && fScannedBase != (uint32_t) vinfo.v_baseaddr) {
+		uint64_t target = (uint64_t) (uint32_t) vinfo.v_baseaddr;
 
 		if (ovlPointAt(target)) {
 			IOLog("MiniIOMobileFramebuffer: the engine scanned %#x, which is a page above the "
 			    "loader's %#x; the plane address has been moved down onto it\n",
-			    fScannedBase, DISP_LOADER_FB_PHYS);
-			fScannedBase = (uint32_t) DISP_LOADER_FB_PHYS;
+			    fScannedBase, (uint32_t) vinfo.v_baseaddr);
+			fScannedBase = (uint32_t) vinfo.v_baseaddr;
 		} else {
 			IOLog("MiniIOMobileFramebuffer: the engine scans %#x and could not be moved to "
 			    "%#x; the picture will be shifted by %d bytes a row\n", fScannedBase,
-			    DISP_LOADER_FB_PHYS,
-			    (int) ((int32_t) fScannedBase - (int32_t) DISP_LOADER_FB_PHYS));
+			    (uint32_t) vinfo.v_baseaddr,
+			    (int) ((int32_t) fScannedBase - (int32_t) (uint32_t) vinfo.v_baseaddr));
 		}
-	} else if (fScannedBase != DISP_LOADER_FB_PHYS) {
+	} else if (fScannedBase != (uint32_t) vinfo.v_baseaddr) {
 		IOLog("MiniIOMobileFramebuffer: the engine scans %#x and the loader handed over %#x: "
-		    "the picture will be shifted by %d bytes a row\n", fScannedBase, DISP_LOADER_FB_PHYS,
-		    (int) ((int32_t) fScannedBase - (int32_t) DISP_LOADER_FB_PHYS));
+		    "the picture will be shifted by %d bytes a row\n", fScannedBase, (uint32_t) vinfo.v_baseaddr,
+		    (int) ((int32_t) fScannedBase - (int32_t) (uint32_t) vinfo.v_baseaddr));
 	}
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
@@ -1826,6 +1951,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 		}
 	}
+	displayKick();
 	if (fFlip) {
 		fFront ^= 1;
 		fOvl[FLIP_OVL_L0_ADDR / 4] = fFlipPA[fFront];
