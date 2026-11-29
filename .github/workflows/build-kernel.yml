@@ -75,7 +75,8 @@ jobs:
       - name: Apply XNU and build the host dependencies
         run: |
           set -euo pipefail
-          export PATH="$THEOS/toolchain/linux/iphone/bin:$PATH"
+          # NOTE: do not put the Theos bin in PATH here: it carries a Mach-O ld, and
+          # the host tools (mig, tcsh) are ELF programs that need the system linker.
           export LD_LIBRARY_PATH="$THEOS/toolchain/linux/iphone/lib:${LD_LIBRARY_PATH:-}"
           export CFLAGS="-O2 -w -std=gnu11"
           if [ ! -d xnu-src/xnu-8796.121.2 ]; then ./xnu/apply.sh; fi
@@ -97,7 +98,6 @@ jobs:
       - name: Build the kernel
         run: |
           set -euo pipefail
-          export PATH="$THEOS/toolchain/linux/iphone/bin:$PATH"
           export LD_LIBRARY_PATH="$THEOS/toolchain/linux/iphone/lib:${LD_LIBRARY_PATH:-}"
           source ./xnu-env.sh
           make kernel DEVICE=xaga JOBS=$(nproc) 2>&1 | tee build.log
