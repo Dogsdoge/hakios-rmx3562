@@ -921,7 +921,7 @@ IOMobileFramebuffer::start(IOService * provider)
 				scanned_pitch = ((volatile uint32_t *) window)[(at + 0x14) / 4] & 0xffffu;
 				IOLog("MiniIOMobileFramebuffer: %s l%u scans %#llx pitch %u; the loader said %#llx "
 				    "pitch %u\n", gOvlBlocks[i].name, layer, (unsigned long long) scanned,
-				    scanned_pitch, (unsigned long long) vinfo.v_baseaddr, vinfo.v_rowbytes);
+				    scanned_pitch, (unsigned long long) vinfo.v_physaddr, vinfo.v_rowbytes);
 			}
 		}
 		if (scanned != 0 && scanned_pitch >= vinfo.v_width * 4) {
@@ -941,7 +941,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		/*
 		 * Nothing was found, so the engine scans where the loader said: no shift to make up.
 		 */
-		fScannedBase = (uint32_t) vinfo.v_baseaddr;
+		fScannedBase = (uint32_t) vinfo.v_physaddr;
 	}
 	if (fScannedPitch == 0) {
 		fScannedPitch = vinfo.v_rowbytes;
@@ -965,7 +965,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	 */
 	{
 		const uint32_t geometry = ((uint32_t) vinfo.v_height << 16) | ((uint32_t) vinfo.v_width / 2);
-		const uint32_t fb = (uint32_t) vinfo.v_baseaddr;
+		const uint32_t fb = (uint32_t) vinfo.v_physaddr;
 		const uint64_t span = (uint64_t) vinfo.v_rowbytes * vinfo.v_height;
 		uint32_t other = 0;
 
@@ -1050,8 +1050,8 @@ IOMobileFramebuffer::start(IOService * provider)
 				gRmxPA[1] = other;
 				displayKick();
 				fBase = gRmxVA[1];
-				IOLog("MiniIOMobileFramebuffer: double buffer: %#x front, %#x back, %u layers\n",
-				    fb, other, gRmxLayers);
+				IOLog("MiniIOMobileFramebuffer: double buffer: front phys %#x / kern va %p, "
+				    "back phys %#x / mapped %p, %u layers\n", fb, gRmxVA[0], other, gRmxVA[1], gRmxLayers);
 			} else {
 				IOLog("MiniIOMobileFramebuffer: the second picture %#x could not be mapped\n", other);
 			}
@@ -1074,24 +1074,24 @@ IOMobileFramebuffer::start(IOService * provider)
 	 * on the next swap says whether it took.
 	 */
 	fBase = (uint8_t *) vinfo.v_baseaddr;
-	if (gScanMove != 0 && fScannedBase != 0 && fScannedBase != (uint32_t) vinfo.v_baseaddr) {
-		uint64_t target = (uint64_t) (uint32_t) vinfo.v_baseaddr;
+	if (gScanMove != 0 && fScannedBase != 0 && fScannedBase != (uint32_t) vinfo.v_physaddr) {
+		uint64_t target = (uint64_t) (uint32_t) vinfo.v_physaddr;
 
 		if (ovlPointAt(target)) {
 			IOLog("MiniIOMobileFramebuffer: the engine scanned %#x, which is a page above the "
 			    "loader's %#x; the plane address has been moved down onto it\n",
-			    fScannedBase, (uint32_t) vinfo.v_baseaddr);
-			fScannedBase = (uint32_t) vinfo.v_baseaddr;
+			    fScannedBase, (uint32_t) vinfo.v_physaddr);
+			fScannedBase = (uint32_t) vinfo.v_physaddr;
 		} else {
 			IOLog("MiniIOMobileFramebuffer: the engine scans %#x and could not be moved to "
 			    "%#x; the picture will be shifted by %d bytes a row\n", fScannedBase,
-			    (uint32_t) vinfo.v_baseaddr,
-			    (int) ((int32_t) fScannedBase - (int32_t) (uint32_t) vinfo.v_baseaddr));
+			    (uint32_t) vinfo.v_physaddr,
+			    (int) ((int32_t) fScannedBase - (int32_t) (uint32_t) vinfo.v_physaddr));
 		}
-	} else if (fScannedBase != (uint32_t) vinfo.v_baseaddr) {
+	} else if (fScannedBase != (uint32_t) vinfo.v_physaddr) {
 		IOLog("MiniIOMobileFramebuffer: the engine scans %#x and the loader handed over %#x: "
-		    "the picture will be shifted by %d bytes a row\n", fScannedBase, (uint32_t) vinfo.v_baseaddr,
-		    (int) ((int32_t) fScannedBase - (int32_t) (uint32_t) vinfo.v_baseaddr));
+		    "the picture will be shifted by %d bytes a row\n", fScannedBase, (uint32_t) vinfo.v_physaddr,
+		    (int) ((int32_t) fScannedBase - (int32_t) (uint32_t) vinfo.v_physaddr));
 	}
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
