@@ -38,6 +38,8 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <machine/machine_routines.h>
+#include <mach/vm_param.h>
+#include <vm/memory_types.h>
 #include <kern/cpu_number.h>
 
 /*
@@ -269,6 +271,7 @@ static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
 #define INTF_TIMING_ENGINE_EN   0x000
 #define INTF_FRAME_COUNT        0x0ac
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 static inline uint32_t refreshHz(void);
 
 static void
@@ -588,6 +591,15 @@ static TUNABLE(uint32_t, gScanMove, "fb_move", 1);
 #define DISP_MUTEX0_EN          (DISP_MUTEX0_BASE + 0x20)
 #define DISP_MUTEX0_SOF         (DISP_MUTEX0_BASE + 0x2c)
 
+/* RMX3562: the two pictures LK leaves live, as a double buffer (see start()). */
+static volatile uint32_t * gRmxAddr[16];
+static uint32_t             gRmxSlice[16];
+static unsigned             gRmxLayers;
+static bool                 gRmxFlip;
+static unsigned             gRmxFront, gRmxBack;
+static uint8_t *            gRmxVA[2];
+static uint32_t             gRmxPA[2];
+
 static void
 displayKick(void)
 {
@@ -611,9 +623,9 @@ displayKick(void)
 
 		if (first == 0) {
 			first = 1;
-			IOLog("MiniIOMobileFramebuffer: kick: mutex0 en %#x sof %#x -> %#x, dsi intsta %#x\n",
+			IOLog("MiniIOMobileFramebuffer: kick: mutex0 en %#x sof %#x -> %#x\n",
 			    mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4], sof,
-			    mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4], mutex[0x3c]);
+			    mutex[(DISP_MUTEX0_SOF - DISP_MUTEX0_BASE) / 4]);
 		}
 	}
 }
@@ -935,13 +947,21 @@ IOMobileFramebuffer::start(IOService * provider)
 		fScannedPitch = vinfo.v_rowbytes;
 	}
 	/*
-	 * RMX3562: LK leaves two pictures live on this panel. The one on the screen is its
-	 * logo (the OVL0/OVL1 layer 1 pair at 0xfebc7000); the kernel's framebuffer is the other
-	 * (the OVL0_2L/OVL1_2L layer 0 pair at 0xfe1af000). Both are the same 1080x2412
-	 * two-slice picture, one DSC slice per pipe. Point every live layer of the other picture
-	 * at the kernel's framebuffer, keeping its offset inside its picture (the right slice
-	 * sits 0x870 bytes in), and give it the kernel's row pitch. Then whichever of the two
-	 * pictures the panel shows, it shows the kernel's.
+	 * RMX3562: LK leaves two pictures live on this panel, and both are composited: its
+	 * logo (the OVL0/OVL1 layer 1 pair at 0xfebc7000) and the kernel's framebuffer (the
+	 * OVL0_2L/OVL1_2L layer 0 pair at 0xfe1af000). The panel runs command mode with DSC,
+	 * and on this SoC the bus refuses a frame that the CPU overwrites while the engine
+	 * reads it (the note below records the same SError on xaga). So the two buffers are
+	 * made into a double buffer:
+	 *
+	 *   - every live layer of both pictures is pointed at the front buffer (the kernel's
+	 *     framebuffer) with the kernel's pitch, and one SOF is submitted to latch it;
+	 *   - each frame is drawn into the other buffer (LK's picture, now free), then every
+	 *     layer is moved to it and one SOF is submitted;
+	 *   - the engine only ever reads the buffer the CPU is not writing.
+	 *
+	 * The second buffer is in the display carve-out and is mapped write-combining the way
+	 * video_console maps the first (ml_io_map is limited to the 8 MB io_submap).
 	 */
 	{
 		const uint32_t geometry = ((uint32_t) vinfo.v_height << 16) | ((uint32_t) vinfo.v_width / 2);
@@ -972,13 +992,13 @@ IOMobileFramebuffer::start(IOService * provider)
 				if (addr < DISP_CARVE_LO || addr >= DISP_CARVE_HI) {
 					continue;
 				}
-				if (addr < fb || (uint64_t) addr >= (uint64_t) fb + span) {
-					if (other == 0 || addr < other) {
-						other = addr;
-					}
+				if ((addr < fb || (uint64_t) addr >= (uint64_t) fb + span) &&
+				    (other == 0 || addr < other)) {
+					other = addr;
 				}
 			}
 		}
+		gRmxLayers = 0;
 		if (other != 0) {
 			for (size_t i = 0; i < sizeof(gOvlBlocks) / sizeof(gOvlBlocks[0]); i++) {
 				vm_offset_t window = ml_io_map((vm_offset_t) gOvlBlocks[i].base, PAGE_SIZE);
@@ -990,7 +1010,7 @@ IOMobileFramebuffer::start(IOService * provider)
 				}
 				src = ((volatile uint32_t *) window)[0x02c / 4];
 				for (layer = 0; layer < 4; layer++) {
-					uint32_t at = 0x030 + 0x20 * layer, size, addr, moved;
+					uint32_t at = 0x030 + 0x20 * layer, size, addr, slice;
 
 					if ((src & (1u << layer)) == 0) {
 						continue;
@@ -1003,16 +1023,37 @@ IOMobileFramebuffer::start(IOService * provider)
 					if (addr < DISP_CARVE_LO || addr >= DISP_CARVE_HI) {
 						continue;
 					}
-					if (addr >= fb && (uint64_t) addr < (uint64_t) fb + span) {
-						continue;       /* already the kernel's picture */
-					}
-					moved = fb + (addr - other);
-					((volatile uint32_t *) window)[(0x0f40 + 0x20 * layer) / 4] = moved;
+					slice = (addr >= fb && (uint64_t) addr < (uint64_t) fb + span) ? addr - fb : addr - other;
+					((volatile uint32_t *) window)[(0x0f40 + 0x20 * layer) / 4] = fb + slice;
 					((volatile uint32_t *) window)[(at + 0x14) / 4] = vinfo.v_rowbytes;
-					IOLog("MiniIOMobileFramebuffer: %s l%u read %#x for the picture on the panel; "
-					    "now reads the kernel's %#x, pitch %u\n", gOvlBlocks[i].name, layer, addr,
-					    moved, vinfo.v_rowbytes);
+					if (gRmxLayers < sizeof(gRmxAddr) / sizeof(gRmxAddr[0])) {
+						gRmxAddr[gRmxLayers] = (volatile uint32_t *) window + (0x0f40 + 0x20 * layer) / 4;
+						gRmxSlice[gRmxLayers] = slice;
+						gRmxLayers++;
+					}
+					IOLog("MiniIOMobileFramebuffer: %s l%u (%#x) now reads the front %#x, slice %#x\n",
+					    gOvlBlocks[i].name, layer, addr, fb + slice, slice);
 				}
+			}
+		}
+		if (gRmxLayers != 0) {
+			vm_offset_t back = ml_io_map_unmappable((vm_offset_t) other,
+			    (vm_size_t) (vinfo.v_rowbytes * vinfo.v_height), VM_WIMG_WCOMB);
+
+			if (back != 0) {
+				gRmxFlip = true;
+				gRmxFront = 0;
+				gRmxBack = 1;
+				gRmxVA[0] = (uint8_t *) vinfo.v_baseaddr;
+				gRmxPA[0] = fb;
+				gRmxVA[1] = (uint8_t *) back;
+				gRmxPA[1] = other;
+				displayKick();
+				fBase = gRmxVA[1];
+				IOLog("MiniIOMobileFramebuffer: double buffer: %#x front, %#x back, %u layers\n",
+				    fb, other, gRmxLayers);
+			} else {
+				IOLog("MiniIOMobileFramebuffer: the second picture %#x could not be mapped\n", other);
 			}
 		}
 	}
@@ -1914,6 +1955,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fFlip) {
 		fBase = fFlipVA[fFront ^ 1];    /* (the picture not on the panel) */
 	}
+	if (gRmxFlip) {
+		fBase = gRmxVA[gRmxBack];        /* (the picture not on the panel) */
+	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
@@ -1961,6 +2005,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
 			}
 		}
+	}
+	if (gRmxFlip) {
+		for (unsigned i = 0; i < gRmxLayers; i++) {
+			*gRmxAddr[i] = gRmxPA[gRmxBack] + gRmxSlice[i];
+		}
+		{
+			unsigned t = gRmxFront;
+
+			gRmxFront = gRmxBack;
+			gRmxBack = t;
+		}
+		__builtin_arm_dsb(0xf);
 	}
 	displayKick();
 	if (fFlip) {
