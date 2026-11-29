@@ -638,6 +638,26 @@ displayKick(void)
 			return;
 		}
 	}
+	{
+		static volatile uint32_t * dsi;
+		static unsigned once;
+		uint32_t vm;
+
+		if (dsi == NULL) {
+			dsi = (volatile uint32_t *) ml_io_map((vm_offset_t) DISP_DSI0_BASE, PAGE_SIZE);
+		}
+		if (dsi != NULL) {
+			vm = dsi[0x200 / 4];
+			if ((vm & 0x21u) != 0x21u) {
+				dsi[0x200 / 4] = vm | 0x21u;     /* VM_CMD_EN | TS_VFP_EN */
+			}
+			if (once == 0) {
+				once = 1;
+				IOLog("MiniIOMobileFramebuffer: kick: dsi vm_cmd %#x -> %#x, con %#x inten %#x\n",
+				    vm, dsi[0x200 / 4], dsi[0x010 / 4], dsi[0x008 / 4]);
+			}
+		}
+	}
 	if ((mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4] & 1u) == 0) {
 		mutex[(DISP_MUTEX0_EN - DISP_MUTEX0_BASE) / 4] = 1;
 	}
@@ -743,6 +763,11 @@ IOMobileFramebuffer::dispDump(void)
 		{ "dsi txrx_ctrl   ", DISP_DSI0_BASE + 0x018ULL },
 		{ "dsi mode_ctrl   ", DISP_DSI0_BASE + 0x014ULL },
 		{ "dsi cmdq_size   ", DISP_DSI0_BASE + 0x060ULL },
+		{ "dsi con_ctrl    ", DISP_DSI0_BASE + 0x010ULL },
+		{ "dsi inten       ", DISP_DSI0_BASE + 0x008ULL },
+		{ "dsi vm_cmd_con  ", DISP_DSI0_BASE + 0x200ULL },
+		{ "dsi state6      ", DISP_DSI0_BASE + 0x160ULL },
+		{ "dsi state7      ", DISP_DSI0_BASE + 0x164ULL },
 		{ "mutex0 en       ", DISP_MUTEX0_BASE + 0x020ULL },
 		{ "mutex0 ctl      ", DISP_MUTEX0_BASE + 0x024ULL },
 		{ "mutex0 sof      ", DISP_MUTEX0_BASE + 0x02cULL },
