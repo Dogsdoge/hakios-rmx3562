@@ -138,4 +138,11 @@ void hakios_gpu_report(const char *why);
 void hakios_gpu_stop(void);
 #endif
 
+
+/* the MT6895 drivers hakios_input_init() calls (mtk/mt6895/drivers/input, .../gpu) */
+void hakios_nvt_init(void);
+void hakios_mt6895_keys_init(void);
+void hakios_mt6895_usb_init(void);
+void hakios_mali610_init(void);
+
 #endif /* _SYS_HAKIOS_INPUT_H_ */

@@ -132,4 +132,10 @@ void hakios_mic_dsp_up(void);          /* the DSP's audio services are up (adsp=
 void hakios_mic_dsp_down(void);        /* before the DSP is shut down at the run's end: what the microphones' path asked for given back */
 #endif
 
+
+/* mtk/mt6895/drivers/audio/: the MT6368 accdet, called from the MT6895 keys driver */
+void hakios_mt6895_headset_init(void);
+void hakios_mt6895_headset_poll(uint32_t elapsed_ms);
+void hakios_mt6895_headset_quiesce(void);
+
 #endif /* _SYS_HAKIOS_AUDIO_H_ */
