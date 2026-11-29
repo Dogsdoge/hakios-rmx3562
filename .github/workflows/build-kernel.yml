@@ -80,6 +80,10 @@ jobs:
           export LD_LIBRARY_PATH="$THEOS/toolchain/linux/iphone/lib:${LD_LIBRARY_PATH:-}"
           export CFLAGS="-O2 -w -std=gnu11"
           if [ ! -d xnu-src/xnu-8796.121.2 ]; then ./xnu/apply.sh; fi
+          # apply.sh only runs when the tree is made. With xnu-src restored from the cache
+          # it is skipped, so lay our files over the tree every time: this is what carries
+          # MiniIOMobileFramebuffer.cpp and the headers changed in this repository.
+          cp -a xnu/files/. xnu-src/xnu-8796.121.2/
           if [ ! -x xnu-deps/host/bin/ld64 ]; then
             if ! ./xnu-deps/setup.sh; then
               echo "=== xnu-deps logs ==="
