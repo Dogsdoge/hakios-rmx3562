@@ -60,6 +60,7 @@ CONFIG_HAKIOS_VIRTIO_INPUT=y
 
 # the touch screen: a Goodix GT9916 ("Berlin-D") or a FocalTech FT3680 on SPI (touchscreen=1). The bus, pins and ... [hakios.goodix.c]
 CONFIG_HAKIOS_GOODIX=y
+CONFIG_HAKIOS_S3910=y
 
 # the power and volume keys, read from the PMIC through the SPMI arbiter (buttons=1) [hakios.buttons.c]
 CONFIG_HAKIOS_BUTTONS=y

@@ -17,3 +17,8 @@ driver GOODIX
 driver BUTTONS
 	file    bsd/dev/hakios.buttons.c
 	help    the power and volume keys, read from the PMIC through the SPMI arbiter (buttons=1)
+
+driver S3910
+	file    bsd/dev/hakios.s3910.c
+	help    the RMX3562's Synaptics S3910 touch screen on SPI2 of the MT6895 (touchscreen=4). The bus,
+	help    pins and supplies are this phone's, read from its live device tree

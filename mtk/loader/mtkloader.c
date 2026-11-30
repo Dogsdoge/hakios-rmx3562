@@ -312,6 +312,14 @@ static void probe_flash(uint64_t reason);
 #define STEP_BAND(n, colour) do { } while (0)
 #endif
 #define MARK_DONE           0x4e44584eu /* "NXDN" */
+/*
+ * MARK_PROBE: the boot menu was reading the PMIC keys when the board stopped; the
+ * watchdog is what brings it back, and this survives the reset, so the next boot skips
+ * the menu and goes to Android instead of reading the same keys again.
+ */
+#define MARK_PROBE          0x4e50424eu /* "NBPN" */
+static volatile int g_probing;          /* the boot menu is in the PMIC key read */
+static int g_menu_off;                  /* MARK_PROBE was found: no menu this boot */
 
 /* The watcher's record of what the kernel was doing when it stopped answering, left in DRAM for
  * the next run of this loader: it cannot write flash itself (the controller is in whatever state
@@ -346,7 +354,7 @@ struct snap_hdr {
 #endif
 
 struct boot_video {
-	uint64_t v_baseAddr, v_display, v_rowBytes, v_width, v_height, v_depth;
+	uint64_t v_baseAddr, v_display, v_rowBytes, v_width, v_height, v_depth, v_length;
 };
 
 #define BOOT_LINE_LENGTH 608
@@ -1573,6 +1581,16 @@ static void __attribute__((noreturn)) chain_android(void)
 
 void loader_fault(uint64_t vec, uint64_t esr, uint64_t elr, uint64_t far)
 {
+	if (g_probing) {
+		/*
+		 * The boot menu's PMIC read faulted. The menu is only a convenience; Android is
+		 * the safe answer, and this vector is the one place that can still take it.
+		 */
+		g_probing = 0;
+		fbc.fg = 0xffffffffu;
+		out("\nboot menu: key probe fault; Android\n");
+		chain_android();
+	}
 	fbc.fg = 0xffff4040u;
 	out("\n*** loader fault: vector ");
 	out_hex(vec);
@@ -5036,6 +5054,140 @@ static int xnu_requested(void)
 	return pmsg_take(boot_xnu_flag, sizeof(boot_xnu_flag) - 1);
 }
 
+/* ---- the boot menu ---------------------------------------------------------- */
+
+/* The PMIF/SWINF_2 window and the SPMI read of the PMIC's key register (mt6363keys). */
+#define MENU_PMIF_BASE      0x1c804000u
+#define MENU_PMIF_ACC       0x880u
+#define MENU_PMIF_RDATA     0x894u
+#define MENU_PMIF_VLD_CLR   0x8a4u
+#define MENU_PMIF_STA       0x8a8u
+#define MENU_KEY_SID        4u
+#define MENU_KEY_REG        0x1eu          /* bit1 power, bit3 volume up; clear = down */
+#define MENU_KEY_POWER      (1u << 1)
+#define MENU_KEY_VOLUP      (1u << 3)
+
+static uint32_t
+menu_rd(uint32_t at)
+{
+	return *(volatile uint32_t *)(uintptr_t)(MENU_PMIF_BASE + at);
+}
+
+static void
+menu_wr(uint32_t at, uint32_t v)
+{
+	*(volatile uint32_t *)(uintptr_t)(MENU_PMIF_BASE + at) = v;
+}
+
+/* 1: a plausible key register in *state; 0: no answer (the menu then boots Android). */
+static int
+pmic_keys(uint32_t *state)
+{
+	uint32_t i, sta, v;
+
+	for (i = 0; i < 20000u; i++) {          /* wait for the channel to be idle */
+		if (((menu_rd(MENU_PMIF_STA) >> 1) & 7u) == 0u) {
+			break;
+		}
+	}
+	if (i == 20000u) {
+		return 0;
+	}
+	menu_wr(MENU_PMIF_ACC, 0xc0000000u | (MENU_KEY_SID << 24) | MENU_KEY_REG);
+	for (i = 0; i < 20000u; i++) {          /* and for the reply */
+		if (((menu_rd(MENU_PMIF_STA) >> 1) & 7u) == 6u) {
+			break;
+		}
+	}
+	if (i == 20000u) {
+		return 0;
+	}
+	v = menu_rd(MENU_PMIF_RDATA) & 0xffu;
+	menu_wr(MENU_PMIF_VLD_CLR, 1u);
+	if ((v & ~0x1eu) != 0 || v == 0) {      /* not a key register answer */
+		return 0;
+	}
+	*state = v;
+	return 1;
+}
+
+/*
+ * The menu: five seconds, Android unless VOL+ is held for 1.5 s. A quick press is the
+ * rescue module's triple press beginning, and it is passed straight to Android, where
+ * the input driver sees it during the boot animation: only a hold means iOS, so the
+ * two never mistake each other. Returns 1 for XNU, 0 for Android.
+ */
+static int
+boot_menu(void)
+{
+	uint32_t state, held = 0;
+	int last = -1, t;
+
+	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
+	fbc.scale = 4;
+	fbc.fg = 0xffffffffu;
+	fbc.x = 80;
+	fbc.y = 560;
+	for (const char *c = "Android"; *c; c++) {
+		fbcon_putc(*c);
+	}
+	fbc.fg = 0xffff4040u;
+	fbc.x = 80;
+	fbc.y = 800;
+	for (const char *c = "iOS"; *c; c++) {
+		fbcon_putc(*c);
+	}
+	fbc.scale = 2;
+	fbc.fg = 0xffc0c0c0u;
+	fbc.x = 80;
+	fbc.y = 1080;
+	for (const char *c = "hold VOL+ 1.5s for iOS"; *c; c++) {
+		fbcon_putc(*c);
+	}
+	fbc.x = 80;
+	fbc.y = 1180;
+	for (const char *c = "quick press: Android (rescue)"; *c; c++) {
+		fbcon_putc(*c);
+	}
+
+	g_probing = 1;
+	marker_set(MARK_PROBE);
+	for (t = 0; t < 500; t++) {             /* 5 s, 10 ms a step */
+		if (last != t / 100) {
+			last = t / 100;
+			fb_rect(80, 1400, 200, 90, 0xff000000u);
+			fbc.scale = 4;
+			fbc.fg = 0xffffffffu;
+			fbc.x = 80;
+			fbc.y = 1400;
+			fbcon_putc((char) ('0' + (5 - last)));
+		}
+		if (!pmic_keys(&state)) {
+			break;
+		}
+		if ((state & MENU_KEY_VOLUP) == 0) {        /* VOL+ down */
+			if (++held >= 150) {
+				g_probing = 0;
+				marker_set(0);
+				return 1;
+			}
+		} else if (held != 0) {                     /* released before the hold */
+			g_probing = 0;
+			marker_set(0);
+			return 0;
+		}
+		if ((state & MENU_KEY_POWER) == 0) {        /* power is not ours */
+			g_probing = 0;
+			marker_set(0);
+			return 0;
+		}
+		dbg_delay_ms(10);
+	}
+	g_probing = 0;
+	marker_set(0);
+	return 0;
+}
+
 static int boot_choice(void)
 {
 #ifdef BOARD_STEPS
@@ -5045,6 +5197,9 @@ static int boot_choice(void)
 #ifdef BOARD_STEPS
 	fb_rect(780, 140, 120, 80, 0xffff0000u);   /* b2: pmsg_take returned */
 #endif
+	if (!xnu && !g_menu_off) {
+		xnu = boot_menu();
+	}
 	uint64_t screen = fbc.base;
 
 #ifdef BOARD_STEPS
@@ -6957,6 +7112,11 @@ void mtkloader_main(uint64_t dtb)
 {
 	uint32_t mark = marker_get();
 
+	if (mark == MARK_PROBE) {
+		/* the key probe hung last boot; do not ask again, go to Android */
+		marker_set(0);
+		g_menu_off = 1;
+	}
 	wdt_disable();
 	lk_dtb = dtb;
 

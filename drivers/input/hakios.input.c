@@ -229,6 +229,7 @@ hakios_input_init(void)
 	hakios_cpufreq_init();
 	hakios_virtio_input_init();
 	hakios_goodix_init();
+	hakios_s3910_init();
 	hakios_tcm_init();
 	hakios_nvt_init();
 	hakios_buttons_init();

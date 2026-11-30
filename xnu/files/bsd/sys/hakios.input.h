@@ -41,6 +41,7 @@ void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 void hakios_input_init(void);
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+void hakios_s3910_init(void);          /* boot-arg touchscreen=4: the RMX3562's Synaptics S3910 on SPI2 */
 void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
 /* MediaTek's (mtk/mt6768/drivers/, and the X6826B's touch screen in its device repository) */
 void hakios_tcm_init(void);            /* boot-arg touchscreen=2: a TD4160 touch screen (TCM protocol) on the MT6768's SPI */
