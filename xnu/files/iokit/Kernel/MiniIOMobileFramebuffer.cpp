@@ -606,6 +606,24 @@ static uint32_t             gRmxPitch[2];      /* each buffer keeps its own row 
 static const uint32_t       gIoMmuBanks[4] = { 0x1e803000, 0x1e804000, 0x1e805000, 0x1e806000 };
 static volatile uint32_t *  gIoMmu[4];
 
+/*
+ * RMX3562: an implementation specific SError on this board is the display bus
+ * refusing a frame (esr=0xbe000411, far a DRAM page, every boot at the second
+ * composite). The exception is counted here and returns, so the frame is lost but
+ * the kernel and the rest of the display path keep going; displayKick() logs the
+ * count, running where console I/O is allowed.
+ */
+static volatile uint32_t gSErrorCount;
+static volatile uintptr_t gSErrorFar;
+
+extern "C" int
+hakios_serror_handle(vm_offset_t far)
+{
+	gSErrorFar = (uintptr_t) far;
+	gSErrorCount = gSErrorCount + 1;
+	return 1;
+}
+
 extern "C" void
 hakios_serror_dump(void)
 {
@@ -711,6 +729,15 @@ displayKick(void)
 	}
 	te2 = i;
 	__builtin_arm_dsb(0xf);
+	{
+		static uint32_t seen;
+
+		if (gSErrorCount != seen) {
+			seen = gSErrorCount;
+			IOLog("MiniIOMobileFramebuffer: %u SError(s) swallowed, last far %#lx\n",
+			    (unsigned) gSErrorCount, (unsigned long) gSErrorFar);
+		}
+	}
 	{
 		static unsigned once;
 

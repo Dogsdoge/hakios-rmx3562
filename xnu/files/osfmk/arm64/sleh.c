@@ -132,6 +132,9 @@ void sleh_irq(arm_saved_state_t *);
 void sleh_fiq(arm_saved_state_t *);
 void sleh_serror(arm_context_t *context, uint32_t esr, vm_offset_t far);
 void sleh_invalid_stack(arm_context_t *context, uint32_t esr, vm_offset_t far) __dead2;
+/* RMX3562: the display bus reports a refused frame as an implementation specific
+ * SError; count it and carry on instead of panicking (hakios_serror_handle). */
+extern int hakios_serror_handle(vm_offset_t far);
 
 static void sleh_interrupt_handler_prologue(arm_saved_state_t *, unsigned int type);
 static void sleh_interrupt_handler_epilogue(void);
@@ -454,6 +457,8 @@ arm64_platform_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far, pl
 		return;
 	} else if (cdp->platform_error_handler != NULL) {
 		cdp->platform_error_handler(cdp->cpu_id, far);
+	} else if (source == PLAT_ERR_SRC_ASYNC && hakios_serror_handle(far)) {
+		return;
 	} else {
 		arm64_implementation_specific_error(state, esr, far);
 	}
