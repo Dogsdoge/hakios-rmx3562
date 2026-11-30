@@ -1243,6 +1243,13 @@ IOMobileFramebuffer::start(IOService * provider)
 			gRmxPitch[1] = vinfo.v_rowbytes;        /* one picture only: nothing to flip */
 		}
 		if (gRmxLayers != 0) {
+			/*
+			 * Both pictures are mapped here, write-combining: the console's mapping of the
+			 * first one is what the kernel's text console left, and writes through it come
+			 * back as SErrors (the second composite raised 76 of them in 20 ms on disp11).
+			 */
+			vm_offset_t front = ml_io_map_unmappable((vm_offset_t) fb,
+			    (vm_size_t) ((uint64_t) vinfo.v_rowbytes * vinfo.v_height), VM_WIMG_WCOMB);
 			vm_offset_t back = ml_io_map_unmappable((vm_offset_t) other,
 			    (vm_size_t) ((uint64_t) gRmxPitch[1] * vinfo.v_height), VM_WIMG_WCOMB);
 
@@ -1250,7 +1257,7 @@ IOMobileFramebuffer::start(IOService * provider)
 				gRmxFlip = true;
 				gRmxFront = 0;
 				gRmxBack = 1;
-				gRmxVA[0] = (uint8_t *) vinfo.v_baseaddr;
+				gRmxVA[0] = (uint8_t *) (front != 0 ? front : vinfo.v_baseaddr);
 				gRmxPA[0] = fb;
 				gRmxVA[1] = (uint8_t *) back;
 				gRmxPA[1] = other;
@@ -2185,8 +2192,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
 			if (layer == 0 && (set & 1) && fGraphics) {
+				/* bzero may use dc zva, which faults on the write-combining framebuffer */
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
-					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+					volatile uint32_t * to = (volatile uint32_t *) (fBase + (size_t) y * fRowBytes);
+
+					for (uint32_t x = 0; x < fPanelWidth; x++) {
+						to[x] = 0;
+					}
 				}
 			}
 			continue;
