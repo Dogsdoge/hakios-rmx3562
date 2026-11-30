@@ -630,7 +630,7 @@ static void
 displayKick(void)
 {
 	static volatile uint32_t * mutex0, * mutex1, * dsi;
-	unsigned i;
+	unsigned i, te = 0;
 
 	if (mutex0 == NULL) {
 		mutex0 = (volatile uint32_t *) ml_io_map(DISP_MUTEX0_BASE, PAGE_SIZE);
@@ -660,6 +660,20 @@ displayKick(void)
 		mutex1[0x008 / 4] = 0;
 		mutex1[0x020 / 4] = 1;
 	}
+	/*
+	 * The LK waits for the panel's TE before it submits a frame. In command mode
+	 * primary_display_trigger (primary_display.c:748) calls DSI0_Wait_TE right before
+	 * dpmgr_path_trigger: ddp_dsi.c:279 clears TE_RDY in DSI_INTSTA and polls it back
+	 * every 2 us, up to 1000 ms. Without the wait the frame goes into the GRAM while
+	 * the panel is mid-scan, and the panel keeps the picture the LK left in it.
+	 * 5000 x 10 us = 50 ms, ten TE periods at 60 Hz; a missed TE costs only this
+	 * frame's latency, the frame is submitted anyway.
+	 */
+	dsi[0x00c / 4] &= ~0x4u;                /* TE_RDY is INTSTA bit 2; write 0 to it */
+	for (i = 0; i < 5000 && (dsi[0x00c / 4] & 0x4u) == 0; i++) {
+		delay(10);
+	}
+	te = i;
 	for (i = 0; i < 200000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
 	}
 	dsi[0xd00 / 4] = 0x002c3909;
@@ -674,9 +688,9 @@ displayKick(void)
 
 		if (once == 0) {
 			once = 1;
-			IOLog("MiniIOMobileFramebuffer: kick: mutex %#x/%#x cmdq %#x size %#x start %#x intsta %#x\n",
+			IOLog("MiniIOMobileFramebuffer: kick: mutex %#x/%#x cmdq %#x size %#x start %#x intsta %#x te %u\n",
 			    mutex0[0x020 / 4], mutex1 ? mutex1[0x020 / 4] : 0, dsi[0xd00 / 4],
-			    dsi[0x060 / 4], dsi[0x000 / 4], dsi[0x00c / 4]);
+			    dsi[0x060 / 4], dsi[0x000 / 4], dsi[0x00c / 4], te);
 		}
 	}
 }
