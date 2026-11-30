@@ -629,12 +629,11 @@ hakios_serror_dump(void)
 static void
 displayKick(void)
 {
-	static volatile uint32_t * mutex0, * mutex1, * dsi;
-	unsigned i, te = 0;
+	static volatile uint32_t * mutex0, * dsi;
+	unsigned i, te = 0, up = 0, down = 0;
 
 	if (mutex0 == NULL) {
 		mutex0 = (volatile uint32_t *) ml_io_map(DISP_MUTEX0_BASE, PAGE_SIZE);
-		mutex1 = (volatile uint32_t *) ml_io_map(DISP_MUTEX0_BASE + 0x400000, PAGE_SIZE);
 		dsi = (volatile uint32_t *) ml_io_map((vm_offset_t) DISP_DSI0_BASE, PAGE_SIZE);
 	}
 	if (mutex0 == NULL || dsi == NULL) {
@@ -644,7 +643,7 @@ displayKick(void)
 	 * The LK's own frame trigger (lk2: ddp_path.c ddp_mutex_enable +
 	 * ddp_dsi.c ddp_dsi_trigger, CMD_MODE):
 	 *
-	 *     MUTEX_CFG = 0; MUTEX_EN(mutex) = 1;          (both blocks when dual)
+	 *     MUTEX_CFG = 0; MUTEX_EN(mutex0) = 1;         (mutex1 only on a dual path)
 	 *     wait DSI_INTSTA.DSI_BUSY == 0
 	 *     DSI_CMDQ[0] = 0x002c3909                     (DCS 0x2C write_memory_start)
 	 *     DSI_CMDQ_CON = 1 | 0x8000
@@ -652,14 +651,12 @@ displayKick(void)
 	 *     wait DSI_INTSTA.DSI_BUSY == 0
 	 *
 	 * Without the 0x2C command the panel keeps the last picture the LK left in its
-	 * GRAM, which is exactly the symptom this port has had.
+	 * GRAM, which is exactly the symptom this port has had. The LK enables the
+	 * second mutex only when its path is dual (ddp_path.c ddp_mutex_enable); the
+	 * panel here reports DSI_DUAL_EN 0, so only mutex0 is enabled.
 	 */
 	mutex0[0x008 / 4] = 0;
 	mutex0[0x020 / 4] = 1;
-	if (mutex1 != NULL) {
-		mutex1[0x008 / 4] = 0;
-		mutex1[0x020 / 4] = 1;
-	}
 	/*
 	 * The LK waits for the panel's TE before it submits a frame. In command mode
 	 * primary_display_trigger (primary_display.c:748) calls DSI0_Wait_TE right before
@@ -674,23 +671,37 @@ displayKick(void)
 		delay(10);
 	}
 	te = i;
-	for (i = 0; i < 200000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+	for (i = 0; i < 2000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+		delay(10);
 	}
 	dsi[0xd00 / 4] = 0x002c3909;
 	dsi[0x060 / 4] = 1 | 0x8000;
 	dsi[0x000 / 4] = 0;
 	dsi[0x000 / 4] = 1;
-	for (i = 0; i < 200000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+	/*
+	 * The frame does not start the moment START is written: the first read of BUSY
+	 * after it still says idle, and a return here let the next frame's copy run into
+	 * the transfer. Wait for BUSY to rise first (200 x 10 us), then for it to fall
+	 * (10000 x 10 us = 100 ms, a frame at four lanes); the LK polls it at 50 us for up
+	 * to a second in command mode (ddp_dsi.c DSI0_WaitNotBusyAfterTrigger).
+	 */
+	for (i = 0; i < 200 && (dsi[0x00c / 4] & 0x80000000u) == 0; i++) {
+		delay(10);
 	}
+	up = i;
+	for (i = 0; i < 10000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+		delay(10);
+	}
+	down = i;
 	__builtin_arm_dsb(0xf);
 	{
 		static unsigned once;
 
 		if (once == 0) {
 			once = 1;
-			IOLog("MiniIOMobileFramebuffer: kick: mutex %#x/%#x cmdq %#x size %#x start %#x intsta %#x te %u\n",
-			    mutex0[0x020 / 4], mutex1 ? mutex1[0x020 / 4] : 0, dsi[0xd00 / 4],
-			    dsi[0x060 / 4], dsi[0x000 / 4], dsi[0x00c / 4], te);
+			IOLog("MiniIOMobileFramebuffer: kick: mutex %#x cmdq %#x size %#x start %#x intsta %#x te %u busy %u/%u\n",
+			    mutex0[0x020 / 4], dsi[0xd00 / 4], dsi[0x060 / 4], dsi[0x000 / 4],
+			    dsi[0x00c / 4], te, up, down);
 		}
 	}
 }
