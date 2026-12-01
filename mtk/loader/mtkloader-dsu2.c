@@ -1509,7 +1509,13 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop_u64(&w, "dram-base", XNU_PHYS_BASE);
 	dt_prop_u64(&w, "dram-size", XNU_MEM_SIZE);
 	dt_prop_u32(&w, "debug-enabled", 1);
-	dt_prop_u32(&w, "display-scale", 2);
+	/*
+	 * Three device pixels a point, the iPhone X this identity carries. It was two, left from the
+	 * 720p port: MobileGestalt then answers a 540 x 1230 @2x screen, WallpaperKit judges every
+	 * @3x wallpaper incompatible and falls back to solid black, and the keyboard and the
+	 * power-off slider are laid out for the wrong screen (upstream DISPLAY.md, boot-1006).
+	 */
+	dt_prop_u32(&w, "display-scale", 3);
 	dt_prop_u32(&w, "display-rotation", 0);
 	dt_prop_str(&w, "psci-method", "smc");
 	static const uint8_t wifi_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x01 };

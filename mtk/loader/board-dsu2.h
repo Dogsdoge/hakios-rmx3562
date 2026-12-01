@@ -872,7 +872,13 @@
  * has to finish before the keys thread takes the channel. mali=5 with its 26 mali_* knobs was
  * trial 694's line; it is kept here, commented, for the round that goes back to the GPU.
  */
-#define XNU_EXTRA_ARGS          "cpus=4 buttons=2 touchscreen=0 keylog=1 fbwidth=1080 fbheight=2412 fb_disp=1 headset=1"
+/*
+ * No fbwidth/fbheight: the display driver's own default is the iPhone X's 1125 x 2436, which
+ * is the screen Darwin's layout knows; forcing the panel's 1080 x 2412 makes UIKit compute
+ * 360 points a side and puts the interface in a class it has no layout for. fb_filter=0 scales
+ * that picture to the panel nearest-neighbour (1125 -> 1080).
+ */
+#define XNU_EXTRA_ARGS          "cpus=4 buttons=2 touchscreen=0 keylog=1 fb_filter=0 fb_disp=1 headset=1"
 #endif
 
 /*
