@@ -371,7 +371,7 @@ static vm_offset_t spi, gpio;
  * Nothing else changes.
  */
 #ifndef S3910_SPI_MODE
-#define S3910_SPI_MODE   0
+#define S3910_SPI_MODE   3
 #endif
 #if S3910_SPI_MODE == 0
 #define S3910_CLOCK_IDLE_HIGH   0
