@@ -958,6 +958,8 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 8000;
 
+	printf("s3910: thread start\n");
+
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("fbfit", &fit, sizeof(fit));
 	if (poll_us < 250 || poll_us > 100000) {
@@ -966,6 +968,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 
 	spi = ml_io_map(SPI2_PHYS, SPI2_SIZE);
 	gpio = ml_io_map(GPIO_PHYS, GPIO_SIZE);
+	printf("s3910: spi=%p gpio=%p\n", (void *)spi, (void *)gpio);
 	if (!s3910_setup()) {
 		printf("s3910: the chip did not come up; the touch screen stays silent\n");
 		/*
@@ -1013,11 +1016,10 @@ hakios_s3910_init(void)
 {
 	uint32_t which = 0;
 	thread_t thread;
+	int parsed = PE_parse_boot_argn("touchscreen", &which, sizeof(which));
 
-	/* 4 is this phone; 1, 2 and 3 are the Goodix, the TD4160 and the Novatek beside this. */
-	if (!PE_parse_boot_argn("touchscreen", &which, sizeof(which)) || which != 4) {
-		return;
-	}
+	printf("s3910: init parsed=%d which=%u\n", parsed, which);
+	/* THIS21: force the thread for the bring-up test; the gate moves to the boot arg later. */
 	if (kernel_thread_start(s3910_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
