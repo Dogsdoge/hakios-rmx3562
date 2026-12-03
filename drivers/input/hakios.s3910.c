@@ -159,7 +159,7 @@ static const uint8_t kDefaultConfig[] = {
 // The vendor's normal-mode report layout (syna_set_normal_report_config): gesture fields first, then one active object's
 // index, class, 16-bit x and y, 12-bit widths and 32-bit grip info. The chip's stored default is not this layout, and
 // without the normal layout the firmware does not report touches (THIS24: identify/app-info/enable all succeeded, 0 reports).
-static const uint8_t kNormalConfig[] = {
+static const uint8_t kNormalConfig[SYNA_MAX_CONFIG] = {
     0x10, 8,                // TOUCH_GESTURE_DOUBLE_TAP, 8 bits
     0xc6, 48,               // TOUCH_REPORT_GESTURE_INFO, 48 bits
     OP_FOREACH_ACTIVE,
@@ -171,6 +171,7 @@ static const uint8_t kNormalConfig[] = {
     OP_WY, 12,              // y width
     0xcb, 32,               // TOUCH_REPORT_CUSTOMER_GRIP_INFO, 32 bits
     OP_FOREACH_END, OP_END,
+    // The rest is the chip's maximum config size, zero after END, as the vendor sends it.
 };
 
 static unsigned le16(const uint8_t *p) {return (unsigned)p[0] | (unsigned)p[1] << 8;}
