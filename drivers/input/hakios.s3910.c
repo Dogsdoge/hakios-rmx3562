@@ -71,8 +71,11 @@
 #define SYNA_CMD_GET_TOUCH_REPORT_CONFIG 0x25
 #define SYNA_CMD_SET_TOUCH_REPORT_CONFIG 0x26
 #define SYNA_CMD_SET_DYNAMIC_CONFIG 0x24
+#define SYNA_CMD_GET_DYNAMIC_CONFIG 0x23
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
+#define SYNA_DC_NO_DOZE 0x01
+#define SYNA_REPORT_LOG 0x9f
 #define SYNA_STATUS_IDLE 0x00
 #define SYNA_STATUS_OK 0x01
 #define SYNA_STATUS_BUSY 0x02
@@ -113,6 +116,8 @@ struct syna_tcm {
     // Application info
     unsigned max_x, max_y, max_objects;
     unsigned app_status;
+    // Dynamic config readback
+    unsigned dc_gesture, dc_freq, dc_doze;
     // Touch report configuration
     uint8_t config[SYNA_MAX_CONFIG];
     unsigned config_len;
@@ -237,6 +242,17 @@ int syna_command(struct syna_tcm *t, uint8_t opcode, const uint8_t *payload, uns
     return SYNA_ERR_TIMEOUT;
 }
 
+static int
+syna_get_dynamic(struct syna_tcm *t, uint8_t id, unsigned *value)
+{
+    const uint8_t request = id;
+
+    if (syna_command(t, SYNA_CMD_GET_DYNAMIC_CONFIG, &request, 1)) return -1;
+    if (t->payload_len < 2) return -1;
+    *value = le16(t->payload);
+    return 0;
+}
+
 static int config_has_coordinates(const uint8_t *c, unsigned n)
 {
     int x = 0, y = 0;
@@ -294,13 +310,18 @@ int syna_setup(struct syna_tcm *t)
         // report rate it was left with (0 before Android's own normal mode), and reports nothing.
         (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, report_60hz, sizeof report_60hz);
     }
+    (void)syna_get_dynamic(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, &t->dc_gesture);
+    (void)syna_get_dynamic(t, SYNA_DC_SET_REPORT_FRE, &t->dc_freq);
+    (void)syna_get_dynamic(t, SYNA_DC_NO_DOZE, &t->dc_doze);
     if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
         if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
     }
     if ((r = read_config(t))) return r;
     if (!config_has_coordinates(t->config, t->config_len)) return SYNA_ERR_CONFIG;
-    const uint8_t report = SYNA_REPORT_TOUCH;
+    // Android's normal mode enables REPORT_LOG, not REPORT_TOUCH: the touch report is enabled by the
+    // report config itself, and this is also the first report that makes the chip assert its IRQ.
+    const uint8_t report = SYNA_REPORT_LOG;
     return syna_command(t, SYNA_CMD_ENABLE_REPORT, &report, 1);
 }
 
@@ -995,6 +1016,8 @@ s3910_setup(void)
 	s3910_log("s3910: config head %02x %02x %02x %02x %02x %02x %02x %02x\n",
 	    tcm.config[0], tcm.config[1], tcm.config[2], tcm.config[3], tcm.config[4],
 	    tcm.config[5], tcm.config[6], tcm.config[7]);
+	s3910_log("s3910: dc gesture=%u report-freq=%u no-doze=%u\n",
+	    tcm.dc_gesture, tcm.dc_freq, tcm.dc_doze);
 	return true;
 }
 
