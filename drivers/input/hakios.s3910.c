@@ -70,6 +70,8 @@
 #define SYNA_CMD_GET_APP_INFO 0x20
 #define SYNA_CMD_GET_TOUCH_REPORT_CONFIG 0x25
 #define SYNA_CMD_SET_TOUCH_REPORT_CONFIG 0x26
+#define SYNA_CMD_SET_DYNAMIC_CONFIG 0x24
+#define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_STATUS_IDLE 0x00
 #define SYNA_STATUS_OK 0x01
 #define SYNA_STATUS_BUSY 0x02
@@ -109,6 +111,7 @@ struct syna_tcm {
     char part[17];
     // Application info
     unsigned max_x, max_y, max_objects;
+    unsigned app_status;
     // Touch report configuration
     uint8_t config[SYNA_MAX_CONFIG];
     unsigned config_len;
@@ -151,6 +154,23 @@ enum {
 // x 16, y 16, z 8, x width 12, y width 12 bits.
 static const uint8_t kDefaultConfig[] = {
     OP_FOREACH_ACTIVE, OP_INDEX, 4, OP_CLASS, 4, OP_X, 16, OP_Y, 16, OP_Z, 8, OP_WX, 12, OP_WY, 12, OP_FOREACH_END, OP_END,
+};
+
+// The vendor's normal-mode report layout (syna_set_normal_report_config): gesture fields first, then one active object's
+// index, class, 16-bit x and y, 12-bit widths and 32-bit grip info. The chip's stored default is not this layout, and
+// without the normal layout the firmware does not report touches (THIS24: identify/app-info/enable all succeeded, 0 reports).
+static const uint8_t kNormalConfig[] = {
+    0x10, 8,                // TOUCH_GESTURE_DOUBLE_TAP, 8 bits
+    0xc6, 48,               // TOUCH_REPORT_GESTURE_INFO, 48 bits
+    OP_FOREACH_ACTIVE,
+    OP_INDEX, 4,            // index
+    OP_CLASS, 4,            // classification
+    OP_X, 16,               // x
+    OP_Y, 16,               // y
+    OP_WX, 12,              // x width
+    OP_WY, 12,              // y width
+    0xcb, 32,               // TOUCH_REPORT_CUSTOMER_GRIP_INFO, 32 bits
+    OP_FOREACH_END, OP_END,
 };
 
 static unsigned le16(const uint8_t *p) {return (unsigned)p[0] | (unsigned)p[1] << 8;}
@@ -255,16 +275,25 @@ int syna_setup(struct syna_tcm *t)
     t->max_x = le16(t->payload + 32);
     t->max_y = le16(t->payload + 34);
     t->max_objects = le16(t->payload + 36);
+    t->app_status = le16(t->payload + 2);
     if (!t->max_objects) t->max_objects = 10;
     if (t->max_objects > SYNA_MAX_OBJECTS) t->max_objects = SYNA_MAX_OBJECTS;
     if (!t->max_x || !t->max_y) return SYNA_ERR_CONFIG;
     if ((r = read_config(t))) return r;
-    if (!config_has_coordinates(t->config, t->config_len)) {
+
+    // The vendor's syna_tcm_normal_mode(): leave wakeup-gesture mode, then install the normal touch layout. The chip's
+    // stored default config is kept only as a fallback, because enabling REPORT_TOUCH on it produced no reports.
+    {
+        const uint8_t no_gesture[3] = {SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0, 0};
+
+        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_gesture, sizeof no_gesture);
+    }
+    if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
         if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
-        if ((r = read_config(t))) return r;
-        if (!config_has_coordinates(t->config, t->config_len)) return SYNA_ERR_CONFIG;
     }
+    if ((r = read_config(t))) return r;
+    if (!config_has_coordinates(t->config, t->config_len)) return SYNA_ERR_CONFIG;
     const uint8_t report = SYNA_REPORT_TOUCH;
     return syna_command(t, SYNA_CMD_ENABLE_REPORT, &report, 1);
 }
@@ -952,8 +981,10 @@ s3910_setup(void)
 		s3910_setup_failed(error);
 		return false;
 	}
-	s3910_log("s3910: %s, version %u, %u x %u, %u objects, config %u bytes%s\n",
-	    tcm.part, tcm.version, tcm.max_x, tcm.max_y, tcm.max_objects, tcm.config_len,
+	s3910_log("s3910: %s, version %u, mode %u, app status %u, %u x %u, %u objects, "
+	    "config %u bytes%s\n",
+	    tcm.part, tcm.version, tcm.mode, tcm.app_status, tcm.max_x, tcm.max_y,
+	    tcm.max_objects, tcm.config_len,
 	    tcm.config_replaced ? " (the default one installed)" : "");
 	return true;
 }
