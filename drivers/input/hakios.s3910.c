@@ -895,6 +895,10 @@ s3910_setup_failed(int error)
 		s3910_log("s3910: the bus answers but not with a marker -- the bits are in the "
 		    "wrong phase\n");
 	}
+	if (error == SYNA_ERR_MODE) {
+		s3910_log("s3910: the chip answered in mode %u, not application (version %u, part %.16s)\n",
+		    tcm.mode, tcm.version, tcm.part);
+	}
 }
 
 /*
