@@ -60,7 +60,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SYNA_RD_CHUNK 64u
+#define SYNA_RD_CHUNK 256u   // Android's MTK driver reads 256 bytes; app info allows a 256-byte report
 #define SYNA_MAX_PAYLOAD 1024u
 #define SYNA_MAX_CONFIG 128u
 #define SYNA_MAX_OBJECTS 16u
@@ -1108,6 +1108,7 @@ picture_y(uint32_t y)
 static bool down[MAX_FINGERS];
 static unsigned reports, touches;
 static uint32_t last_x, last_y;
+static uint32_t irq_lows;
 
 /*
  * A report turned into what /dev/redwood-touch wants: a landing and a lifting of its own rather than
@@ -1158,6 +1159,49 @@ report(void)
 	reports++;
 }
 
+/*
+ * THIS27: sample the line the chip asserts, at 100 us, and read once even while it looks idle.
+ * Android drives this line through an EINT and a threaded handler; polling every 8 ms is the one
+ * host-side difference left that could miss a short report pulse. A read with nothing waiting is
+ * harmless for a diagnostic (it shows as a bad marker), and a valid header here proves the chip
+ * had data the main loop would otherwise never see.
+ */
+static void
+s3910_irq_watch(uint32_t ms, const char *tag)
+{
+	uint32_t last = pin_get(PIN_IRQ), falls = 0, rises = 0, lows = 0;
+
+	for (uint32_t i = 0; i < ms * 10; i++) {
+		uint32_t now = pin_get(PIN_IRQ);
+
+		if (last && !now) {
+			falls++;
+		}
+		if (!last && now) {
+			rises++;
+		}
+		if (!now) {
+			lows++;
+		}
+		last = now;
+		delay(100);
+	}
+	s3910_log("s3910: irq %s %u ms: falls=%u rises=%u low=%u\n", tag, ms, falls, rises, lows);
+}
+
+static void
+s3910_probe_once(const char *tag)
+{
+	int r = syna_recv(&tcm);
+
+	s3910_log("s3910: idle probe %s: r=%d code=%#x len=%u head %02x %02x %02x %02x\n",
+	    tag, r, tcm.code, tcm.payload_len, tcm.last_header[0], tcm.last_header[1],
+	    tcm.last_header[2], tcm.last_header[3]);
+	if (r == 0 && tcm.code == SYNA_REPORT_TOUCH && syna_parse_touch(&tcm) == 0) {
+		report();
+	}
+}
+
 /* ---- the thread that watches the line ---- */
 
 /*
@@ -1168,13 +1212,13 @@ report(void)
 static void
 s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint32_t poll_us = 8000;
+	uint32_t poll_us = 500;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("fbfit", &fit, sizeof(fit));
 	if (poll_us < 250 || poll_us > 100000) {
-		poll_us = 8000;
+		poll_us = 500;
 	}
 
 	spi = ml_io_map(SPI2_PHYS, SPI2_SIZE);
@@ -1197,6 +1241,12 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the touch screen's interrupt line is looked at every %u us\n", poll_us);
+	delay(1000000);
+	s3910_irq_watch(200, "at 1s");
+	s3910_probe_once("at 1s");
+	delay(3000000);
+	s3910_irq_watch(200, "at 5s");
+	s3910_probe_once("at 5s");
 
 	for (unsigned tick = 1;; tick++) {
 		/*
@@ -1205,8 +1255,10 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		 * either.
 		 */
 		while (!pin_get(PIN_IRQ)) {
-			int error = syna_recv(&tcm);
+			int error;
 
+			irq_lows++;
+			error = syna_recv(&tcm);
 			if (error) {
 				/* Out of step with the chip: let the next assertion start afresh. */
 				break;
@@ -1216,6 +1268,11 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 					report();
 				}
 			}
+		}
+		if (tick % (10 * (1000000 / poll_us)) == 0) {
+			s3910_log("s3910: t=%us irq=%s lows=%u messages=%u bad=%u reports=%u\n",
+			    tick / (1000000 / poll_us), pin_get(PIN_IRQ) ? "idle" : "asserted",
+			    irq_lows, tcm.messages, tcm.bad_marker, reports);
 		}
 		if (tick % (60 * (1000000 / poll_us)) == 0) {
 			s3910_log("s3910: so far %u reports and %u finger positions, the last at %u, %u; "
