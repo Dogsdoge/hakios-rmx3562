@@ -72,6 +72,7 @@
 #define SYNA_CMD_SET_TOUCH_REPORT_CONFIG 0x26
 #define SYNA_CMD_SET_DYNAMIC_CONFIG 0x24
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
+#define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_STATUS_IDLE 0x00
 #define SYNA_STATUS_OK 0x01
 #define SYNA_STATUS_BUSY 0x02
@@ -286,8 +287,12 @@ int syna_setup(struct syna_tcm *t)
     // stored default config is kept only as a fallback, because enabling REPORT_TOUCH on it produced no reports.
     {
         const uint8_t no_gesture[3] = {SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0, 0};
+        const uint8_t report_60hz[3] = {SYNA_DC_SET_REPORT_FRE, 1, 0};
 
         (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_gesture, sizeof no_gesture);
+        // The vendor's syna_report_refresh_switch() sends this in normal mode; the chip otherwise keeps the
+        // report rate it was left with (0 before Android's own normal mode), and reports nothing.
+        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, report_60hz, sizeof report_60hz);
     }
     if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
@@ -987,6 +992,9 @@ s3910_setup(void)
 	    tcm.part, tcm.version, tcm.mode, tcm.app_status, tcm.max_x, tcm.max_y,
 	    tcm.max_objects, tcm.config_len,
 	    tcm.config_replaced ? " (the default one installed)" : "");
+	s3910_log("s3910: config head %02x %02x %02x %02x %02x %02x %02x %02x\n",
+	    tcm.config[0], tcm.config[1], tcm.config[2], tcm.config[3], tcm.config[4],
+	    tcm.config[5], tcm.config[6], tcm.config[7]);
 	return true;
 }
 
