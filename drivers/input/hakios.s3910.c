@@ -39,6 +39,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.pmif.h>
 #include <sys/systm.h>
 
 // SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -136,7 +137,7 @@ int syna_parse_touch(struct syna_tcm *t);
 #define MARKER 0xa5
 #define PADDING 0x5a
 #define HEADER 4u
-#define RESPONSE_MS 500u
+#define RESPONSE_MS 1000u
 #define POLL_MS 15u
 
 // Touch report configuration op codes (each but the structural ones is followed by its bit width).
@@ -361,6 +362,109 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 static vm_offset_t spi, gpio;
 
+extern void loader_log_line(const char *line);
+
+/*
+ * One line into both logs: printf reaches the kernel message buffer (and, through the loader,
+ * the tail of it that survives the 128 KiB ring), while loader_log_line writes the same text
+ * into the loader's own log, which keeps whole lines however far the message buffer has wrapped.
+ */
+static void
+s3910_log(const char *format, ...)
+{
+	char line[256];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	printf("%s", line);
+}
+
+/*
+ * The panel's two supplies, from the vendor touch driver's touchpanel_common_driver.c:
+ * vdd_2v8 is mt6368_vtp at 3.0 V and vcc_1v8 is mt6368_vmc at 1.8 V. Android's regulator
+ * framework enables both at probe; this kernel has none, and whether the boot chain leaves
+ * them on is unmeasured. Read the PMIC's own enable and selector bytes, then turn them on at
+ * the vendor's voltages only when they are not already on.
+ *
+ * Register addresses and table indexes: drivers/regulator/mt6368-regulator.c. VTP and VMC
+ * share ldo_volt_table1, where selector 4 is 1.8 V and selector 11 is 3.0 V.
+ */
+#define MT6368_SID      PMIF_SID_MT6368
+#define VTP_EN_REG      0x1c87u
+#define VTP_VOSEL_REG   0x1da5u
+#define VMC_EN_REG      0x1ca4u
+#define VMC_VOSEL_REG   0x1dadu
+#define VTP_3000MV      11u
+#define VMC_1800MV      4u
+
+static bool
+rail_read(uint16_t reg, uint8_t *value)
+{
+	pmif_status_t status = pmif_read8(MT6368_SID, reg, value);
+
+	if (status != PMIF_OK) {
+		s3910_log("s3910: pmic read %#04x: %s\n", reg, pmif_status_name(status));
+		return false;
+	}
+	return true;
+}
+
+static bool
+rail_write(uint16_t reg, uint8_t value)
+{
+	pmif_status_t status = pmif_write8(MT6368_SID, reg, value);
+
+	if (status != PMIF_OK) {
+		s3910_log("s3910: pmic write %#04x=%#02x: %s\n", reg, value, pmif_status_name(status));
+		return false;
+	}
+	return true;
+}
+
+static void
+s3910_rails_on(void)
+{
+	uint8_t vtp_en = 0, vtp_sel = 0, vmc_en = 0, vmc_sel = 0;
+	bool vtp_ok, vmc_ok;
+
+	if (pmif_init() != PMIF_OK) {
+		s3910_log("s3910: the PMIC bus did not map; the rails stay as they are\n");
+		return;
+	}
+	vtp_ok = rail_read(VTP_EN_REG, &vtp_en) && rail_read(VTP_VOSEL_REG, &vtp_sel);
+	vmc_ok = rail_read(VMC_EN_REG, &vmc_en) && rail_read(VMC_VOSEL_REG, &vmc_sel);
+	s3910_log("s3910: rails before: vtp%s en=%u sel=%u; vmc%s en=%u sel=%u\n",
+	    vtp_ok ? "" : "?", vtp_en, vtp_sel, vmc_ok ? "" : "?", vmc_en, vmc_sel);
+
+	/* avdd first, then vddi, the order the vendor's power_control() uses. */
+	if (vtp_ok) {
+		if ((vtp_sel & 0xf) != VTP_3000MV) {
+			rail_write(VTP_VOSEL_REG, (uint8_t)((vtp_sel & ~0xf) | VTP_3000MV));
+		}
+		if (!(vtp_en & 0x1)) {
+			rail_write(VTP_EN_REG, (uint8_t)(vtp_en | 0x1));
+		}
+	}
+	if (vmc_ok) {
+		if ((vmc_sel & 0xf) != VMC_1800MV) {
+			rail_write(VMC_VOSEL_REG, (uint8_t)((vmc_sel & ~0xf) | VMC_1800MV));
+		}
+		if (!(vmc_en & 0x1)) {
+			rail_write(VMC_EN_REG, (uint8_t)(vmc_en | 0x1));
+		}
+	}
+	delay(10000);
+
+	if (rail_read(VTP_EN_REG, &vtp_en) && rail_read(VTP_VOSEL_REG, &vtp_sel) &&
+	    rail_read(VMC_EN_REG, &vmc_en) && rail_read(VMC_VOSEL_REG, &vmc_sel)) {
+		s3910_log("s3910: rails after: vtp en=%u sel=%u; vmc en=%u sel=%u\n",
+		    vtp_en, vtp_sel, vmc_en, vmc_sel);
+	}
+}
+
 /*
  * TODO(BRINGUP) -- MUST MEASURE: the SPI mode is the one thing that cannot be settled from the
  * read-only material. VERIFIED from live DT: the phone's spi2 node sets neither spi-cpol nor
@@ -519,10 +623,15 @@ pins_init(void)
 static void
 s3910_reset(void)
 {
+	/*
+	 * The vendor driver's numbers (synaptics_tcm_S3910.h): reset held low for 10 ms after the
+	 * rails are up, then 80 ms before the first command. This driver used 1 ms and 20 ms,
+	 * which is shorter than the chip's own bring-up sequence.
+	 */
 	pin_set(PIN_RST, false);
-	delay(1000);
+	delay(10000);
 	pin_set(PIN_RST, true);
-	delay(20000);
+	delay(80000);
 }
 
 /* ---- the SPI controller ---- */
@@ -703,12 +812,25 @@ spi_by_hand(const uint8_t *tx, uint8_t *rx, uint32_t length, uint32_t gap_us)
 
 /* ---- the bus the protocol runs on (SynaTcm.h: struct syna_bus) ---- */
 
+/*
+ * THIS23: write by hand as well. The controller's source clock is unverified (the DT calls it
+ * 26 MHz, Android's clk_summary reads the mux at 208 MHz, and the boot chain leaves the mux
+ * where it found it); at 208 MHz the FIFO's three ticks would clock commands out at 34.7 MHz,
+ * seven times the chip's 5 MHz ceiling. The hand-driven path has no mux, no FIFO and no clock
+ * gate to be wrong about, which is what the bring-up needs.
+ */
+#define S3910_WRITES_BY_HAND 1
+
 static int
 s3910_bus_write(__unused void *ctx, const uint8_t *tx, size_t len)
 {
 	if (len == 0) {
 		return -1;
 	}
+#if S3910_WRITES_BY_HAND
+	spi_by_hand(tx, NULL, (uint32_t)len, 0);
+	return 0;
+#else
 	if (len > SPI_FIFO_BYTES) {
 		/* Longer than the FIFO: one chip-select cycle by hand keeps the frame whole. */
 		spi_by_hand(tx, NULL, (uint32_t)len, 0);
@@ -720,6 +842,7 @@ s3910_bus_write(__unused void *ctx, const uint8_t *tx, size_t len)
 	stalls++;
 	spi_by_hand(tx, NULL, (uint32_t)len, 0);
 	return 0;
+#endif
 }
 
 static int
@@ -761,15 +884,16 @@ static struct syna_tcm tcm;
 static void
 s3910_setup_failed(int error)
 {
-	printf("s3910: setup stopped at %d after %u messages (%u bad markers, %u bad padding, "
+	s3910_log("s3910: setup stopped at %d after %u messages (%u bad markers, %u bad padding, "
 	    "%u bad continuations, %u too long; last header %02x %02x %02x %02x)\n",
 	    error, tcm.messages, tcm.bad_marker, tcm.bad_padding, tcm.bad_continued, tcm.too_long,
 	    tcm.last_header[0], tcm.last_header[1], tcm.last_header[2], tcm.last_header[3]);
 	if (tcm.messages == 0) {
-		printf("s3910: nothing came back at all -- check SPI mode (S3910_SPI_MODE), "
-		    "the pinmux, the clock gate and the panel's rails\n");
+		s3910_log("s3910: nothing came back at all -- check the rails, the reset line, "
+		    "the pinmux and the write path\n");
 	} else if (tcm.bad_marker != 0) {
-		printf("s3910: the bus answers but not with a marker -- try -DS3910_SPI_MODE=3\n");
+		s3910_log("s3910: the bus answers but not with a marker -- the bits are in the "
+		    "wrong phase\n");
 	}
 }
 
@@ -791,19 +915,31 @@ s3910_setup(void)
 	tcm.bus.sleep_ms = s3910_bus_sleep_ms;
 	tcm.bus.now_ms = s3910_bus_now_ms;
 
-	printf("s3910: reset, then the protocol\n");
+	s3910_log("s3910: reset, then the protocol; mode %u, writes by hand\n", S3910_SPI_MODE);
+	s3910_rails_on();
 	pins_init();
 	pins_to_gpio();                 /* the pins idle before the controller takes them */
 	s3910_reset();
+	s3910_log("s3910: after reset irq=%d rst=%d\n", pin_get(PIN_IRQ), pin_get(PIN_RST));
 	pins_to_spi();
 	spi_setup();
+	s3910_log("s3910: spi cfg0=%#x cfg1=%#x cfg2=%#x cmd=%#x status=%#x pad=%#x\n",
+	    rd(spi, SPI_CFG0), rd(spi, SPI_CFG1), rd(spi, SPI_CFG2), rd(spi, SPI_CMD),
+	    rd(spi, SPI_STATUS0), rd(spi, SPI_PAD_SEL));
+	s3910_log("s3910: gpio mode 3d0=%#x 3e0=%#x 400=%#x 4a0=%#x; "
+	    "dir 13=%#x 14=%#x 16=%#x 26=%#x; din 13=%#x 16=%#x 26=%#x\n",
+	    rd(gpio, 0x3d0), rd(gpio, 0x3e0), rd(gpio, 0x400), rd(gpio, 0x4a0),
+	    rd(gpio, 0x004 + 0x10 * 13), rd(gpio, 0x004 + 0x10 * 14),
+	    rd(gpio, 0x004 + 0x10 * 16), rd(gpio, 0x004 + 0x10 * 26),
+	    rd(gpio, 0x200 + 0x10 * 13), rd(gpio, 0x200 + 0x10 * 16),
+	    rd(gpio, 0x200 + 0x10 * 26));
 
 	error = syna_setup(&tcm);
 	if (error) {
 		s3910_setup_failed(error);
 		return false;
 	}
-	printf("s3910: %s, version %u, %u x %u, %u objects, config %u bytes%s\n",
+	s3910_log("s3910: %s, version %u, %u x %u, %u objects, config %u bytes%s\n",
 	    tcm.part, tcm.version, tcm.max_x, tcm.max_y, tcm.max_objects, tcm.config_len,
 	    tcm.config_replaced ? " (the default one installed)" : "");
 	return true;
@@ -958,6 +1094,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 8000;
 
+	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("fbfit", &fit, sizeof(fit));
 	if (poll_us < 250 || poll_us > 100000) {
@@ -966,8 +1103,15 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 
 	spi = ml_io_map(SPI2_PHYS, SPI2_SIZE);
 	gpio = ml_io_map(GPIO_PHYS, GPIO_SIZE);
+	s3910_log("s3910: spi=%p gpio=%p\n", (void *)spi, (void *)gpio);
+	if (spi == 0 || gpio == 0) {
+		s3910_log("s3910: the SPI or GPIO window did not map; nothing to try\n");
+		for (;;) {
+			delay(1000000);
+		}
+	}
 	if (!s3910_setup()) {
-		printf("s3910: the chip did not come up; the touch screen stays silent\n");
+		s3910_log("s3910: the chip did not come up; the touch screen stays silent\n");
 		/*
 		 * Returning from a kernel thread would run off its stack. Park instead, and let a
 		 * reboot (with another S3910_SPI_MODE, most likely) be the retry.
@@ -976,7 +1120,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			delay(1000000);
 		}
 	}
-	printf("s3910: the touch screen's interrupt line is looked at every %u us\n", poll_us);
+	s3910_log("s3910: the touch screen's interrupt line is looked at every %u us\n", poll_us);
 
 	for (unsigned tick = 1;; tick++) {
 		/*
@@ -998,7 +1142,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		if (tick % (60 * (1000000 / poll_us)) == 0) {
-			printf("s3910: so far %u reports and %u finger positions, the last at %u, %u; "
+			s3910_log("s3910: so far %u reports and %u finger positions, the last at %u, %u; "
 			    "the interrupt line is %s; %u messages, %u bad markers; %u transfers the "
 			    "controller would not finish\n",
 			    reports, touches, last_x, last_y, pin_get(PIN_IRQ) ? "idle" : "asserted",
@@ -1013,14 +1157,13 @@ hakios_s3910_init(void)
 {
 	uint32_t which = 0;
 	thread_t thread;
+	int parsed = PE_parse_boot_argn("touchscreen", &which, sizeof(which));
 
-	/* 4 is this phone; 1, 2 and 3 are the Goodix, the TD4160 and the Novatek beside this. */
-	if (!PE_parse_boot_argn("touchscreen", &which, sizeof(which)) || which != 4) {
-		return;
-	}
+	s3910_log("s3910: init parsed=%d which=%u\n", parsed, which);
+	/* THIS23: force the thread for the bring-up test; the gate moves to the boot arg later. */
 	if (kernel_thread_start(s3910_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
-		printf("s3910: cannot start the thread that reads the touch screen\n");
+		s3910_log("s3910: cannot start the thread that reads the touch screen\n");
 	}
 }
