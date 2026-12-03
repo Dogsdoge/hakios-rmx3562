@@ -13,12 +13,13 @@
  * itself:
  *   pins     GPIO110 is the chip select, 111 the data out, 112 the clock and 109 the data in, all at
  *            function 1; GPIO135 is the interrupt line, low while the chip has something to say;
- *            GPIO212 its reset, active low. The MT6895 puts each bank of eight pins in its own
- *            sixteen bytes, so every register is addressed by the group of its pin, never as one
- *            flat bank -- the MT6768 layout this driver was adapted from has only one.
- *   SPI      the controller in FIFO mode, polled; commands go out through the FIFO, reports come in
- *            with the four pins driven by hand, twenty microseconds a byte, the way the loader
- *            reads this family of chips
+ *            GPIO212 its reset, active low. The MT6895 keeps DIR/DOUT/DIN one register per
+ *            THIRTY-TWO pins and the four-bit function per eight; the MT6768 layout this driver
+ *            was adapted from had all its pins in the first thirty-two and could use one register.
+ *   SPI      the controller in FIFO mode, polled, with commands and reports also driven by hand:
+ *            at bring-up every byte goes through the four pins, twenty microseconds a byte, the
+ *            way the loader reads this family of chips. The FIFO path stays for when the
+ *            controller's clock is known.
  *   chip     a message is a 0xa5 marker, a code, two bytes of length, the payload and a 0x5a; the
  *            touch report inside is a bit stream the chip itself describes when asked, so the
  *            payload is parsed by SynaTcm.c, not by a layout written here
@@ -500,10 +501,15 @@ wr(vm_offset_t base, uint32_t at, uint32_t value)
 /* ---- the pins ---- */
 
 /*
- * The MT6895 numbers its GPIO registers sixteen bytes apart, one block per eight pins, so a
- * register is its base plus 0x10 times the group the pin falls in (pin / 8), and within the block
- * the pin is bit (pin % 8) of the direction and output registers and four bits (pin % 8) * 4 wide
- * in the mode register.
+ * The MT6895 keeps a direction, an output and an input register per THIRTY-TWO pins, sixteen
+ * bytes apart: pins 0..31 at 0x004/0x104/0x200, 32..63 at 0x014/0x114/0x210, and so on
+ * (Linux pinctrl-mtk-common: din_offset + (pin / 32) * 16). Only the four-bit function field is
+ * per eight pins, at 0x300 + (pin / 8) * 0x10.
+ *
+ * The MT6768 driver this was adapted from had its four pins in the first thirty-two, so it could
+ * use one fixed register; this phone's pins are 109, 110, 111, 112, 135 and 212, and a pin / 8
+ * stride aimed the reset, the chip select and the clock at registers that belong to no pin of
+ * this block. That is why nothing was ever clocked out.
  */
 #define GPIO_DIR_SET(group)     (0x004 + 0x10 * (group))
 #define GPIO_DIR_CLR(group)     (0x008 + 0x10 * (group))
@@ -512,6 +518,8 @@ wr(vm_offset_t base, uint32_t at, uint32_t value)
 #define GPIO_DIN(group)         (0x200 + 0x10 * (group))
 #define GPIO_MODE(pin)          (0x300 + ((pin) / 8) * 0x10)
 #define GPIO_MODE_SHIFT(pin)    (((pin) % 8) * 4)
+#define GPIO_GROUP(pin)         ((pin) / 32)
+#define GPIO_BIT(pin)           (1u << ((pin) % 32))
 
 #define PIN_MI          109             /* the chip's data out, the controller's in */
 #define PIN_CS          110
@@ -533,27 +541,29 @@ static const unsigned spi_pins[] = { PIN_MI, PIN_CS, PIN_MO, PIN_CLK };
 static inline void
 pin_dir(unsigned pin, bool out)
 {
-	wr(gpio, out ? GPIO_DIR_SET(pin / 8) : GPIO_DIR_CLR(pin / 8), 1u << (pin % 8));
+	wr(gpio, out ? GPIO_DIR_SET(GPIO_GROUP(pin)) : GPIO_DIR_CLR(GPIO_GROUP(pin)),
+	    GPIO_BIT(pin));
 }
 
 static inline void
 pin_set(unsigned pin, bool high)
 {
-	wr(gpio, high ? GPIO_DOUT_SET(pin / 8) : GPIO_DOUT_CLR(pin / 8), 1u << (pin % 8));
+	wr(gpio, high ? GPIO_DOUT_SET(GPIO_GROUP(pin)) : GPIO_DOUT_CLR(GPIO_GROUP(pin)),
+	    GPIO_BIT(pin));
 }
 
 static inline bool
 pin_get(unsigned pin)
 {
-	return (rd(gpio, GPIO_DIN(pin / 8)) >> (pin % 8)) & 1u;
+	return (rd(gpio, GPIO_DIN(GPIO_GROUP(pin))) & GPIO_BIT(pin)) != 0;
 }
 
 /* Long enough for a pad to settle; one register read is already most of a microsecond. */
 static inline void
 pin_settle(void)
 {
-	(void)rd(gpio, GPIO_DIN(PIN_MI / 8));
-	(void)rd(gpio, GPIO_DIN(PIN_MI / 8));
+	(void)rd(gpio, GPIO_DIN(GPIO_GROUP(PIN_MI)));
+	(void)rd(gpio, GPIO_DIN(GPIO_GROUP(PIN_MI)));
 }
 
 static void
@@ -770,6 +780,7 @@ spi_by_hand(const uint8_t *tx, uint8_t *rx, uint32_t length, uint32_t gap_us)
 			uint8_t answer;
 
 			pin_set(PIN_MO, (out >> bit) & 1);
+			pin_settle();                   /* the data is stable before the leading edge */
 #if S3910_SPI_MODE == 3
 			pin_set(PIN_CLK, false);        /* leading edge; the clock idles high */
 			pin_settle();
@@ -931,12 +942,10 @@ s3910_setup(void)
 	    rd(spi, SPI_CFG0), rd(spi, SPI_CFG1), rd(spi, SPI_CFG2), rd(spi, SPI_CMD),
 	    rd(spi, SPI_STATUS0), rd(spi, SPI_PAD_SEL));
 	s3910_log("s3910: gpio mode 3d0=%#x 3e0=%#x 400=%#x 4a0=%#x; "
-	    "dir 13=%#x 14=%#x 16=%#x 26=%#x; din 13=%#x 16=%#x 26=%#x\n",
+	    "dir 3=%#x 4=%#x 6=%#x; din 3=%#x 4=%#x 6=%#x\n",
 	    rd(gpio, 0x3d0), rd(gpio, 0x3e0), rd(gpio, 0x400), rd(gpio, 0x4a0),
-	    rd(gpio, 0x004 + 0x10 * 13), rd(gpio, 0x004 + 0x10 * 14),
-	    rd(gpio, 0x004 + 0x10 * 16), rd(gpio, 0x004 + 0x10 * 26),
-	    rd(gpio, 0x200 + 0x10 * 13), rd(gpio, 0x200 + 0x10 * 16),
-	    rd(gpio, 0x200 + 0x10 * 26));
+	    rd(gpio, 0x004 + 0x10 * 3), rd(gpio, 0x004 + 0x10 * 4), rd(gpio, 0x004 + 0x10 * 6),
+	    rd(gpio, 0x200 + 0x10 * 3), rd(gpio, 0x200 + 0x10 * 4), rd(gpio, 0x200 + 0x10 * 6));
 
 	error = syna_setup(&tcm);
 	if (error) {
