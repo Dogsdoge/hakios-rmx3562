@@ -75,6 +75,9 @@
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
+#define SYNA_DC_STIMULUS_FINGERS 0x0a
+#define SYNA_DC_TOUCH_HOLD 0xd4
+#define SYNA_DC_GRIP_ENABLED 0xde
 #define SYNA_REPORT_LOG 0x9f
 #define SYNA_STATUS_IDLE 0x00
 #define SYNA_STATUS_OK 0x01
@@ -118,6 +121,7 @@ struct syna_tcm {
     unsigned app_status;
     // Dynamic config readback
     unsigned dc_gesture, dc_freq, dc_doze;
+    unsigned dc_hold, dc_grip, dc_fingers;
     // Touch report configuration
     uint8_t config[SYNA_MAX_CONFIG];
     unsigned config_len;
@@ -304,15 +308,25 @@ int syna_setup(struct syna_tcm *t)
     {
         const uint8_t no_gesture[3] = {SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0, 0};
         const uint8_t report_60hz[3] = {SYNA_DC_SET_REPORT_FRE, 1, 0};
+        const uint8_t no_touch_hold[3] = {SYNA_DC_TOUCH_HOLD, 0, 0};
+        const uint8_t no_grip[3] = {SYNA_DC_GRIP_ENABLED, 0, 0};
 
         (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_gesture, sizeof no_gesture);
         // The vendor's syna_report_refresh_switch() sends this in normal mode; the chip otherwise keeps the
         // report rate it was left with (0 before Android's own normal mode), and reports nothing.
         (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, report_60hz, sizeof report_60hz);
+        // Android's syna_tcm_enable_fingerprint(0) clears touch-hold; leaving it set can hold touch reports.
+        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_touch_hold, sizeof no_touch_hold);
+        // THIS27 showed the report engine alive (0x9f log reports) but no 0x11 touch report; turn the grip
+        // filter off as well, so a default/blank grip zone cannot swallow the touch.
+        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_grip, sizeof no_grip);
     }
     (void)syna_get_dynamic(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, &t->dc_gesture);
     (void)syna_get_dynamic(t, SYNA_DC_SET_REPORT_FRE, &t->dc_freq);
     (void)syna_get_dynamic(t, SYNA_DC_NO_DOZE, &t->dc_doze);
+    (void)syna_get_dynamic(t, SYNA_DC_TOUCH_HOLD, &t->dc_hold);
+    (void)syna_get_dynamic(t, SYNA_DC_GRIP_ENABLED, &t->dc_grip);
+    (void)syna_get_dynamic(t, SYNA_DC_STIMULUS_FINGERS, &t->dc_fingers);
     if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
         if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
@@ -1016,8 +1030,9 @@ s3910_setup(void)
 	s3910_log("s3910: config head %02x %02x %02x %02x %02x %02x %02x %02x\n",
 	    tcm.config[0], tcm.config[1], tcm.config[2], tcm.config[3], tcm.config[4],
 	    tcm.config[5], tcm.config[6], tcm.config[7]);
-	s3910_log("s3910: dc gesture=%u report-freq=%u no-doze=%u\n",
-	    tcm.dc_gesture, tcm.dc_freq, tcm.dc_doze);
+	s3910_log("s3910: dc gesture=%u freq=%u no-doze=%u hold=%u grip=%u fingers=%u\n",
+	    tcm.dc_gesture, tcm.dc_freq, tcm.dc_doze, tcm.dc_hold, tcm.dc_grip,
+	    tcm.dc_fingers);
 	return true;
 }
 
