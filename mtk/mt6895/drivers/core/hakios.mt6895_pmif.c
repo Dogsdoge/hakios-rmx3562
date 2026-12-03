@@ -46,8 +46,20 @@ pmif_init(void)
 	ready = pmif_base != 0;
 	hakios_spmi_unlock();
 	if (candidate != 0) {
-		/* Free a losing mapping outside the lock, with the rounded VM size. */
+#if defined(PMIF_MMIO_TEST) && PMIF_MMIO_TEST
+		/* The model gives every mapper its own allocation. */
 		ml_io_unmap(candidate, round_page((vm_size_t)PMIF_SIZE_DECLARED));
+#else
+		/*
+		 * ml_io_map() on this port carves the window out of the permanent 8 MiB I/O
+		 * map, and ml_io_unmap() on such a sub-range panics in vm_map_delete
+		 * ("Attempting to remove permanent VM map entry", THIS23 real-device log:
+		 * 0xfffffff2809d0000..0xfffffff2809d4000 inside 0xfffffff280834000..
+		 * 0xfffffff281034000). Leave the losing alias in place: one 16 KiB mapping,
+		 * never dereferenced; every consumer uses the winner's pmif_base.
+		 */
+		(void)candidate;
+#endif
 	}
 	return ready ? PMIF_OK : PMIF_E_DEAD;
 }
