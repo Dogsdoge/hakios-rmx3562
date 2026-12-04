@@ -81,6 +81,14 @@
 #define SYNA_DC_STIMULUS_FINGERS 0x0a
 #define SYNA_DC_TOUCH_HOLD 0xd4
 #define SYNA_DC_GRIP_ENABLED 0xde
+#define SYNA_DC_DISABLE_NOISE_MITIGATION 0x02
+#define SYNA_DC_INHIBIT_FREQUENCY_SHIFT 0x03
+#define SYNA_DC_REQUESTED_FREQUENCY 0x04
+#define SYNA_DC_NO_BASELINE_RELAXATION 0x08
+#define SYNA_DC_DARK_ZONE_ENABLE 0xdd
+#define SYNA_DC_GRIP_DARK_ZONE_X 0xdf
+#define SYNA_DC_GRIP_DARK_ZONE_Y 0xe0
+#define SYNA_DC_GRIP_ABS_DARK_X 0xe1
 #define SYNA_REPORT_LOG 0x9f
 #define SYNA_STATUS_IDLE 0x00
 #define SYNA_STATUS_OK 0x01
@@ -1258,6 +1266,89 @@ s3910_state(const char *tag, uint32_t seconds)
 	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
 }
 
+/* ---- THIS33: TE probe and the phase matrix ---- */
+
+/*
+ * The panel's TE is the display sync the S3910 may be waiting for. GPIO 40 is the TE EINT in the
+ * live DT (dsi_te, pinmux 0x2801); sample it as a GPIO for half a second, then put the mode back.
+ * Edges > 0 means the panel is driving TE while iOS draws.
+ */
+#define PIN_TE 40
+
+static void
+s3910_te_probe(unsigned ms)
+{
+	uint32_t at = GPIO_MODE(PIN_TE);
+	uint32_t original = rd(gpio, at);
+	unsigned edges = 0;
+	bool last;
+
+	pin_mode(PIN_TE, PIN_FUNC_GPIO);
+	pin_dir(PIN_TE, false);
+	last = pin_get(PIN_TE);
+	for (unsigned i = 0; i < ms; i++) {
+		for (unsigned j = 0; j < 20; j++) {
+			const bool now = pin_get(PIN_TE);
+
+			if (now != last) {
+				++edges;
+				last = now;
+			}
+			delay(50);
+		}
+	}
+	wr(gpio, at, original);
+	s3910_log("s3910: TE gpio%u edges=%u over %u ms, level=%d\n",
+	    PIN_TE, edges, ms, last);
+}
+
+static void
+s3910_dc(uint8_t id, unsigned value)
+{
+	uint8_t p[3] = {id, (uint8_t)value, (uint8_t)(value >> 8)};
+
+	(void)syna_command(&tcm, SYNA_CMD_SET_DYNAMIC_CONFIG, p, sizeof p);
+}
+
+static void
+s3910_phase(unsigned phase)
+{
+	const uint8_t touch_report = SYNA_REPORT_TOUCH;
+
+	switch (phase) {
+	case 1:
+		s3910_dc(SYNA_DC_SET_REPORT_FRE, 0);
+		(void)syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &touch_report, 1);
+		s3910_log("s3910: phase 1: 60 Hz report rate + ENABLE_REPORT(0x11)\n");
+		break;
+	case 2:
+		s3910_dc(SYNA_DC_DISABLE_NOISE_MITIGATION, 1);
+		s3910_dc(SYNA_DC_INHIBIT_FREQUENCY_SHIFT, 1);
+		s3910_dc(SYNA_DC_NO_BASELINE_RELAXATION, 1);
+		s3910_log("s3910: phase 2: noise mitigation off, frequency shift inhibited, "
+		    "baseline relaxation off\n");
+		break;
+	case 3:
+		s3910_dc(SYNA_DC_GRIP_ENABLED, 1);
+		s3910_dc(SYNA_DC_DARK_ZONE_ENABLE, 5);
+		s3910_dc(SYNA_DC_GRIP_DARK_ZONE_X, 0x24);
+		s3910_dc(SYNA_DC_GRIP_DARK_ZONE_Y, 0xf5);
+		s3910_dc(SYNA_DC_GRIP_ABS_DARK_X, 0x0a);
+		s3910_log("s3910: phase 3: grip 1 + Android dark zone\n");
+		break;
+	case 4:
+		s3910_dc(SYNA_DC_DISABLE_HSYNC, 0);
+		s3910_dc(SYNA_DC_REQUESTED_FREQUENCY, 60);
+		s3910_log("s3910: phase 4: HSYNC input enabled, requested frequency 60\n");
+		break;
+	case 5:
+		s3910_dc(SYNA_DC_NO_DOZE, 0);
+		s3910_dc(SYNA_DC_CONTROL_LBP_HBP, 2);
+		s3910_log("s3910: phase 5: doze default, LBP 2\n");
+		break;
+	}
+}
+
 /* ---- the thread that watches the line ---- */
 
 /*
@@ -1270,7 +1361,8 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint64_t started, next, next_health;
+	uint64_t started, next, next_phase;
+	unsigned phase = 0;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
@@ -1314,9 +1406,10 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
+	s3910_te_probe(500);
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
-	next_health = started + 30000;
+	next_phase = started + 20000;
 	for (;;) {
 		uint32_t spins = 0;
 
@@ -1335,12 +1428,10 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
 				}
-				if (now_ms >= next_health) {
-					const uint8_t report = SYNA_REPORT_LOG;
-					const int polled = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &report, 1);
-
-					s3910_log("s3910: health poll %s\n", polled ? "failed" : "sent");
-					next_health = now_ms + 30000;
+				if (now_ms >= next_phase && phase < 5) {
+					++phase;
+					s3910_phase(phase);
+					next_phase = now_ms + 20000;
 				}
 			}
 			delay(poll_us);
