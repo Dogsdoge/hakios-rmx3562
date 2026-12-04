@@ -1274,7 +1274,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
-	started = s3910_bus_now_ms();
+	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
 		uint32_t spins = 0;
@@ -1289,7 +1289,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 				uint64_t now_ms;
 
 				spins = 0;
-				now_ms = s3910_bus_now_ms();
+				now_ms = s3910_bus_now_ms(NULL);
 				if (now_ms >= next) {
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
