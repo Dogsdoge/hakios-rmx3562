@@ -75,6 +75,8 @@
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
+#define SYNA_DC_DISABLE_HSYNC 0x05
+#define SYNA_DC_CONTROL_LBP_HBP 0x11
 #define SYNA_DC_STIMULUS_FINGERS 0x0a
 #define SYNA_DC_TOUCH_HOLD 0xd4
 #define SYNA_DC_GRIP_ENABLED 0xde
@@ -85,6 +87,7 @@
 #define SYNA_STATUS_CONTINUED 0x03
 #define SYNA_REPORT_IDENTIFY 0x10
 #define SYNA_REPORT_TOUCH 0x11
+#define SYNA_REPORT_HBP_TOUCH 0x23
 #define SYNA_MODE_APPLICATION 0x01
 
 // Errors (negative), as the GENI library numbers them where they overlap.
@@ -122,6 +125,7 @@ struct syna_tcm {
     // Dynamic config readback
     unsigned dc_gesture, dc_freq, dc_doze;
     unsigned dc_hold, dc_grip, dc_fingers;
+    unsigned dc_hsync, dc_lbp;
     // Touch report configuration
     uint8_t config[SYNA_MAX_CONFIG];
     unsigned config_len;
@@ -129,6 +133,7 @@ struct syna_tcm {
     struct syna_object objects[SYNA_MAX_OBJECTS];
     // Evidence
     uint32_t messages, reports, bad_marker, bad_padding, bad_continued, too_long;
+    uint32_t rpt_touch, rpt_hbp, rpt_log, rpt_other;
     uint8_t last_header[4];
 };
 
@@ -195,6 +200,13 @@ int syna_recv(struct syna_tcm *t)
     if (rx[0] != MARKER) {++t->bad_marker; return SYNA_ERR_PROTO;}
     t->code = rx[1];
     t->payload_len = 0;
+    /* THIS29: which report codes are actually on the wire; the chip may be in HBP (0x23), not LBP (0x11). */
+    if (t->code >= SYNA_REPORT_IDENTIFY) {
+        if (t->code == SYNA_REPORT_TOUCH) ++t->rpt_touch;
+        else if (t->code == SYNA_REPORT_HBP_TOUCH) ++t->rpt_hbp;
+        else if (t->code == SYNA_REPORT_LOG) ++t->rpt_log;
+        else ++t->rpt_other;
+    }
     const unsigned len = le16(rx + 2);
     // Idle, busy and continued-read headers carry nothing, whatever their length field says.
     if (t->code == SYNA_STATUS_IDLE || t->code == SYNA_STATUS_BUSY || t->code == SYNA_STATUS_CONTINUED) return 0;
@@ -310,6 +322,9 @@ int syna_setup(struct syna_tcm *t)
         const uint8_t report_60hz[3] = {SYNA_DC_SET_REPORT_FRE, 1, 0};
         const uint8_t no_touch_hold[3] = {SYNA_DC_TOUCH_HOLD, 0, 0};
         const uint8_t no_grip[3] = {SYNA_DC_GRIP_ENABLED, 0, 0};
+        const uint8_t no_hsync[3] = {SYNA_DC_DISABLE_HSYNC, 1, 0};
+        const uint8_t no_doze[3] = {SYNA_DC_NO_DOZE, 1, 0};
+        const uint8_t lbp_mode[3] = {SYNA_DC_CONTROL_LBP_HBP, 2, 0};   // 2 = LBP, 1 = HBP
 
         (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_gesture, sizeof no_gesture);
         // The vendor's syna_report_refresh_switch() sends this in normal mode; the chip otherwise keeps the
@@ -320,6 +335,13 @@ int syna_setup(struct syna_tcm *t)
         // THIS27 showed the report engine alive (0x9f log reports) but no 0x11 touch report; turn the grip
         // filter off as well, so a default/blank grip zone cannot swallow the touch.
         (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_grip, sizeof no_grip);
+        // THIS29: iOS gives the chip no display TE/HSYNC; let it scan on its own and stay out of doze.
+        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_hsync, sizeof no_hsync);
+        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_doze, sizeof no_doze);
+        // The new HBP driver documents 2 as LBP (the touch report 0x11 mode) and 1 as HBP (0x23); ask for
+        // LBP explicitly so the code statistics below say whether the firmware honours it.
+        (void)syna_get_dynamic(t, SYNA_DC_CONTROL_LBP_HBP, &t->dc_lbp);
+        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, lbp_mode, sizeof lbp_mode);
     }
     (void)syna_get_dynamic(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, &t->dc_gesture);
     (void)syna_get_dynamic(t, SYNA_DC_SET_REPORT_FRE, &t->dc_freq);
@@ -327,6 +349,8 @@ int syna_setup(struct syna_tcm *t)
     (void)syna_get_dynamic(t, SYNA_DC_TOUCH_HOLD, &t->dc_hold);
     (void)syna_get_dynamic(t, SYNA_DC_GRIP_ENABLED, &t->dc_grip);
     (void)syna_get_dynamic(t, SYNA_DC_STIMULUS_FINGERS, &t->dc_fingers);
+    (void)syna_get_dynamic(t, SYNA_DC_DISABLE_HSYNC, &t->dc_hsync);
+    (void)syna_get_dynamic(t, SYNA_DC_CONTROL_LBP_HBP, &t->dc_lbp);
     if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
         if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
@@ -1030,9 +1054,12 @@ s3910_setup(void)
 	s3910_log("s3910: config head %02x %02x %02x %02x %02x %02x %02x %02x\n",
 	    tcm.config[0], tcm.config[1], tcm.config[2], tcm.config[3], tcm.config[4],
 	    tcm.config[5], tcm.config[6], tcm.config[7]);
-	s3910_log("s3910: dc gesture=%u freq=%u no-doze=%u hold=%u grip=%u fingers=%u\n",
+	s3910_log("s3910: dc gesture=%u freq=%u no-doze=%u hold=%u grip=%u fingers=%u "
+	    "disable-hsync=%u lbp=%u\n",
 	    tcm.dc_gesture, tcm.dc_freq, tcm.dc_doze, tcm.dc_hold, tcm.dc_grip,
-	    tcm.dc_fingers);
+	    tcm.dc_fingers, tcm.dc_hsync, tcm.dc_lbp);
+	s3910_log("s3910: reports so far touch=%u hbp=%u log=%u other=%u\n",
+	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
 	return true;
 }
 
@@ -1285,9 +1312,11 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		if (tick % (10 * (1000000 / poll_us)) == 0) {
-			s3910_log("s3910: t=%us irq=%s lows=%u messages=%u bad=%u reports=%u\n",
+			s3910_log("s3910: t=%us irq=%s lows=%u messages=%u bad=%u reports=%u "
+			    "codes touch=%u hbp=%u log=%u other=%u\n",
 			    tick / (1000000 / poll_us), pin_get(PIN_IRQ) ? "idle" : "asserted",
-			    irq_lows, tcm.messages, tcm.bad_marker, reports);
+			    irq_lows, tcm.messages, tcm.bad_marker, reports,
+			    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
 		}
 		if (tick % (60 * (1000000 / poll_us)) == 0) {
 			s3910_log("s3910: so far %u reports and %u finger positions, the last at %u, %u; "
