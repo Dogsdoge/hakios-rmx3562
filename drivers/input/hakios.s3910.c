@@ -59,15 +59,15 @@
 #define SYNA_TCM_H
 #include <stdint.h>
 #include <stddef.h>
-#include "touchfw.h"
 
 #define SYNA_RD_CHUNK 256u   // Android's MTK driver reads 256 bytes; app info allows a 256-byte report
-#define SYNA_MAX_PAYLOAD 1024u
+#define SYNA_MAX_PAYLOAD 4096u
 #define SYNA_MAX_CONFIG 128u
 #define SYNA_MAX_OBJECTS 16u
 
 #define SYNA_CMD_IDENTIFY 0x02
 #define SYNA_CMD_ENABLE_REPORT 0x05
+#define SYNA_CMD_DISABLE_REPORT 0x06
 #define SYNA_CMD_GET_APP_INFO 0x20
 #define SYNA_CMD_GET_TOUCH_REPORT_CONFIG 0x25
 #define SYNA_CMD_SET_TOUCH_REPORT_CONFIG 0x26
@@ -94,6 +94,8 @@
 #define SYNA_DC_ERROR_PRIORITY 0xd5
 #define SYNA_DC_NOISE_LENGTH 0xd6
 #define SYNA_DC_LOW_TEMP_ENABLE 0xfd
+#define SYNA_REPORT_DELTA 0x12
+#define SYNA_REPORT_RAW 0x13
 #define SYNA_REPORT_LOG 0x9f
 #define SYNA_STATUS_IDLE 0x00
 #define SYNA_STATUS_OK 0x01
@@ -153,6 +155,12 @@ struct syna_tcm {
     // THIS32: the 0x9f report is Synaptics' struct health_info (ten LE16 fields, 20 bytes).
     unsigned h_valid, h_grip_count, h_grip_x, h_grip_y, h_scans, h_base_err;
     unsigned h_freq, h_noise, h_cid, h_shield, h_rst;
+    // THIS37: liveness of the sensor itself. The touch report only says what the firmware decided to
+    // report; the delta (0x12) and raw (0x13) images are what its scan engine measured. They are
+    // enabled after the normal setup, and a hash that changes from frame to frame means the panel's
+    // capacitance is moving under the finger -- the controller and the sensor are alive, and what is
+    // missing is only the report path. A constant hash means nothing is being sensed.
+    uint32_t d_frames, d_changes, d_len, d_hash, d_min, d_max, r_frames;
 };
 
 // One message into t->code / t->payload. 0, or a negative error (SYNA_ERR_PROTO: not a message, e.g. the controller is not talking).
@@ -279,6 +287,28 @@ int syna_recv(struct syna_tcm *t)
     }
     t->payload_len = len;
     ++t->messages;
+    if (t->code == SYNA_REPORT_DELTA || t->code == SYNA_REPORT_RAW) {
+        uint32_t hash = 2166136261u;
+        unsigned lo = 255, hi = 0;
+
+        for (unsigned i = 0; i < len; i++) {
+            const uint8_t byte = t->payload[i];
+
+            hash = (hash ^ byte) * 16777619u;
+            if (byte < lo) lo = byte;
+            if (byte > hi) hi = byte;
+        }
+        if (t->code == SYNA_REPORT_DELTA) {
+            ++t->d_frames;
+            if (t->d_frames > 1 && hash != t->d_hash) ++t->d_changes;
+            t->d_hash = hash;
+            t->d_len = len;
+            t->d_min = lo;
+            t->d_max = hi;
+        } else {
+            ++t->r_frames;
+        }
+    }
     if (t->code == SYNA_REPORT_LOG) s3910_health(t);
     return 0;
 }
@@ -351,16 +381,26 @@ static int read_config(struct syna_tcm *t)
 
 int syna_setup(struct syna_tcm *t)
 {
-    // THIS36: the firmware has just been downloaded and started (s3910_fw_download), so the chip
-    // is in application mode and only the identify/config path remains.
-    int r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
+    int r;
+
+    // THIS35: the vendor probe's reset path (syna_tcm_reset): the first command after the two
+    // resets is GET_BOOT_INFO; because the cached mode is still 0 it then runs the application
+    // firmware (0x14) and reads the boot info once more, then the default report config. Our old
+    // setup sent IDENTIFY first, which is not what a cold boot does.
+    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
+    t->bus.sleep_ms(t->bus.ctx, 100);
+    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    if ((r = read_config(t))) return r;
+
+    r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
     if (r) return r;
     if (t->payload_len < 18) return SYNA_ERR_PROTO;
     t->version = t->payload[0];
     t->mode = t->payload[1];
     memcpy(t->part, t->payload + 2, 16);
     t->part[16] = 0;
-    if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;   // the firmware has been downloaded; a non-application mode is a real failure
+    if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;   // no firmware download here: the S3910 boots from its flash
     if ((r = syna_command(t, SYNA_CMD_GET_APP_INFO, NULL, 0))) return r;
     // Application info: eight LE16 fields, a 16-byte customer config id, then max x, max y, max objects (offsets 32, 34, 36).
     if (t->payload_len < 46) return SYNA_ERR_PROTO;
@@ -414,6 +454,21 @@ int syna_setup(struct syna_tcm *t)
     (void)syna_get_dynamic(t, SYNA_DC_NOISE_LENGTH, &t->dc_noise);
     (void)syna_get_dynamic(t, SYNA_DC_CHARGER_CONNECTED, &t->dc_charger);
     (void)syna_get_dynamic(t, SYNA_DC_LOW_TEMP_ENABLE, &t->dc_lowtemp);
+
+    // THIS37: ask for the scan engine's own picture. Android never does this in normal use; it is
+    // how we tell a controller that is not scanning from one whose scan is not being reported.
+    {
+        const uint8_t delta = SYNA_REPORT_DELTA;
+        const int dr = syna_command(t, SYNA_CMD_ENABLE_REPORT, &delta, 1);
+
+        s3910_log("s3910: delta report 0x12: %s (%d)\n", dr ? "refused" : "enabled", dr);
+        if (dr) {
+            const uint8_t raw = SYNA_REPORT_RAW;
+            const int rr = syna_command(t, SYNA_CMD_ENABLE_REPORT, &raw, 1);
+
+            s3910_log("s3910: raw report 0x13: %s (%d)\n", rr ? "refused" : "enabled", rr);
+        }
+    }
     return r;
 }
 
@@ -1030,38 +1085,6 @@ s3910_bus_now_ms(__unused void *ctx)
 	return ns / 1000000;
 }
 
-/* ---- THIS36: the firmware the controller keeps in RAM ---- */
-
-/*
- * The S3910 runs its application firmware from RAM and loses it at every reset. Android downloads
- * the 140,688-byte APP_CODE image at every boot (the four-second gap between its identify and its
- * normal mode is that download), and a kernel that skips it leaves the chip in its ROM bootloader:
- * it answers IDENTIFY and the health report, but never scans. This is the ROMBOOT download:
- * 0x45, the length, a 14-byte header whose first byte carries the image size's top byte, the image
- * itself, then 0x42 to run it. One chip-select per transfer, by hand and with no gap, because the
- * bootloader stops waiting if the stream pauses.
- */
-static void
-s3910_fw_download(void)
-{
-	static uint8_t message[3 + 14 + TOUCH_FW_SIZE];
-	const uint32_t len = 14 + TOUCH_FW_SIZE;
-	const uint8_t run[3] = {0x42, 0, 0};   /* TCM_CMD_ROMBOOT_RUN */
-
-	message[0] = 0x45;                     /* TCM_CMD_ROMBOOT_DOWNLOAD */
-	message[1] = (uint8_t)len;
-	message[2] = (uint8_t)(len >> 8);
-	for (unsigned i = 0; i < 14; i++) message[3 + i] = 0;
-	message[3] = (uint8_t)(TOUCH_FW_SIZE >> 16);
-	memcpy(message + 3 + 14, touch_fw, TOUCH_FW_SIZE);
-
-	s3910_log("s3910: sending the %u-byte firmware image\n", TOUCH_FW_SIZE);
-	spi_by_hand(message, NULL, sizeof message, 0);
-	delay(100000);                         /* MODE_SWITCH_DELAY_MS */
-	spi_by_hand(run, NULL, sizeof run, 0);
-	s3910_log("s3910: firmware sent and run\n");
-}
-
 /* ---- bringing the chip up ---- */
 
 static struct syna_tcm tcm;
@@ -1127,8 +1150,6 @@ s3910_setup(void)
 	    rd(gpio, 0x3d0), rd(gpio, 0x3e0), rd(gpio, 0x400), rd(gpio, 0x4a0),
 	    rd(gpio, 0x004 + 0x10 * 3), rd(gpio, 0x004 + 0x10 * 4), rd(gpio, 0x004 + 0x10 * 6),
 	    rd(gpio, 0x200 + 0x10 * 3), rd(gpio, 0x200 + 0x10 * 4), rd(gpio, 0x200 + 0x10 * 6));
-
-	s3910_fw_download();
 
 	error = syna_setup(&tcm);
 	if (error) {
@@ -1302,10 +1323,13 @@ static void
 s3910_state(const char *tag, uint32_t seconds)
 {
 	s3910_log("s3910: t=%us %s irq=%s falls=%u rises=%u lows=%u messages=%u bad=%u "
-	    "reports=%u codes touch=%u hbp=%u log=%u other=%u\n",
+	    "reports=%u codes touch=%u hbp=%u log=%u other=%u delta=%u dchg=%u dlen=%u dh=%08x "
+	    "dmin=%u dmax=%u raw=%u\n",
 	    seconds, tag, pin_get(PIN_IRQ) ? "idle" : "asserted",
 	    irq_falls, irq_rises, irq_lows, tcm.messages, tcm.bad_marker, reports,
-	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
+	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other,
+	    tcm.d_frames, tcm.d_changes, tcm.d_len, tcm.d_hash, tcm.d_min, tcm.d_max,
+	    tcm.r_frames);
 }
 
 /* ---- the thread that watches the line ---- */
@@ -1396,7 +1420,12 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		 */
 		while (!pin_get(PIN_IRQ)) {
 			int error;
+			uint64_t now_ms = s3910_bus_now_ms(NULL);
 
+			if (now_ms >= next) {
+				s3910_state("reading", (uint32_t)((now_ms - started) / 1000));
+				next = now_ms + 10000;
+			}
 			irq_lows++;
 			error = syna_recv(&tcm);
 			if (error) {

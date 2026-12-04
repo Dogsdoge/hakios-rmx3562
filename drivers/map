@@ -68,4 +68,3 @@ power   bsd/dev/hakios.pmic.c
 power   bsd/dev/hakios.battguard.c
 bluetooth bsd/dev/hakios.bt.c
 input	bsd/dev/hakios.s3910.c
-input	bsd/dev/touchfw.h
