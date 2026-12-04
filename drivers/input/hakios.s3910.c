@@ -300,6 +300,11 @@ int syna_recv(struct syna_tcm *t)
         }
         if (t->code == SYNA_REPORT_DELTA) {
             ++t->d_frames;
+            if (t->d_frames == 1) {
+                s3910_log("s3910: delta head %02x %02x %02x %02x %02x %02x %02x %02x len=%u\n",
+                    t->payload[0], t->payload[1], t->payload[2], t->payload[3],
+                    t->payload[4], t->payload[5], t->payload[6], t->payload[7], len);
+            }
             if (t->d_frames > 1 && hash != t->d_hash) ++t->d_changes;
             t->d_hash = hash;
             t->d_len = len;
