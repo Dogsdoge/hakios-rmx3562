@@ -59,6 +59,7 @@
 #define SYNA_TCM_H
 #include <stdint.h>
 #include <stddef.h>
+#include "touchfw.h"
 
 #define SYNA_RD_CHUNK 256u   // Android's MTK driver reads 256 bytes; app info allows a 256-byte report
 #define SYNA_MAX_PAYLOAD 1024u
@@ -350,26 +351,16 @@ static int read_config(struct syna_tcm *t)
 
 int syna_setup(struct syna_tcm *t)
 {
-    int r;
-
-    // THIS35: the vendor probe's reset path (syna_tcm_reset): the first command after the two
-    // resets is GET_BOOT_INFO; because the cached mode is still 0 it then runs the application
-    // firmware (0x14) and reads the boot info once more, then the default report config. Our old
-    // setup sent IDENTIFY first, which is not what a cold boot does.
-    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
-    (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
-    t->bus.sleep_ms(t->bus.ctx, 100);
-    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
-    if ((r = read_config(t))) return r;
-
-    r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
+    // THIS36: the firmware has just been downloaded and started (s3910_fw_download), so the chip
+    // is in application mode and only the identify/config path remains.
+    int r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
     if (r) return r;
     if (t->payload_len < 18) return SYNA_ERR_PROTO;
     t->version = t->payload[0];
     t->mode = t->payload[1];
     memcpy(t->part, t->payload + 2, 16);
     t->part[16] = 0;
-    if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;   // no firmware download here: the S3910 boots from its flash
+    if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;   // the firmware has been downloaded; a non-application mode is a real failure
     if ((r = syna_command(t, SYNA_CMD_GET_APP_INFO, NULL, 0))) return r;
     // Application info: eight LE16 fields, a 16-byte customer config id, then max x, max y, max objects (offsets 32, 34, 36).
     if (t->payload_len < 46) return SYNA_ERR_PROTO;
@@ -1039,6 +1030,38 @@ s3910_bus_now_ms(__unused void *ctx)
 	return ns / 1000000;
 }
 
+/* ---- THIS36: the firmware the controller keeps in RAM ---- */
+
+/*
+ * The S3910 runs its application firmware from RAM and loses it at every reset. Android downloads
+ * the 140,688-byte APP_CODE image at every boot (the four-second gap between its identify and its
+ * normal mode is that download), and a kernel that skips it leaves the chip in its ROM bootloader:
+ * it answers IDENTIFY and the health report, but never scans. This is the ROMBOOT download:
+ * 0x45, the length, a 14-byte header whose first byte carries the image size's top byte, the image
+ * itself, then 0x42 to run it. One chip-select per transfer, by hand and with no gap, because the
+ * bootloader stops waiting if the stream pauses.
+ */
+static void
+s3910_fw_download(void)
+{
+	static uint8_t message[3 + 14 + TOUCH_FW_SIZE];
+	const uint32_t len = 14 + TOUCH_FW_SIZE;
+	const uint8_t run[3] = {0x42, 0, 0};   /* TCM_CMD_ROMBOOT_RUN */
+
+	message[0] = 0x45;                     /* TCM_CMD_ROMBOOT_DOWNLOAD */
+	message[1] = (uint8_t)len;
+	message[2] = (uint8_t)(len >> 8);
+	for (unsigned i = 0; i < 14; i++) message[3 + i] = 0;
+	message[3] = (uint8_t)(TOUCH_FW_SIZE >> 16);
+	memcpy(message + 3 + 14, touch_fw, TOUCH_FW_SIZE);
+
+	s3910_log("s3910: sending the %u-byte firmware image\n", TOUCH_FW_SIZE);
+	spi_by_hand(message, NULL, sizeof message, 0);
+	delay(100000);                         /* MODE_SWITCH_DELAY_MS */
+	spi_by_hand(run, NULL, sizeof run, 0);
+	s3910_log("s3910: firmware sent and run\n");
+}
+
 /* ---- bringing the chip up ---- */
 
 static struct syna_tcm tcm;
@@ -1104,6 +1127,8 @@ s3910_setup(void)
 	    rd(gpio, 0x3d0), rd(gpio, 0x3e0), rd(gpio, 0x400), rd(gpio, 0x4a0),
 	    rd(gpio, 0x004 + 0x10 * 3), rd(gpio, 0x004 + 0x10 * 4), rd(gpio, 0x004 + 0x10 * 6),
 	    rd(gpio, 0x200 + 0x10 * 3), rd(gpio, 0x200 + 0x10 * 4), rd(gpio, 0x200 + 0x10 * 6));
+
+	s3910_fw_download();
 
 	error = syna_setup(&tcm);
 	if (error) {
