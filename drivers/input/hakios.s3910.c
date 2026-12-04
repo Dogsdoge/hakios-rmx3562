@@ -72,6 +72,7 @@
 #define SYNA_CMD_SET_TOUCH_REPORT_CONFIG 0x26
 #define SYNA_CMD_SET_DYNAMIC_CONFIG 0x24
 #define SYNA_CMD_GET_DYNAMIC_CONFIG 0x23
+#define SYNA_CMD_REZERO 0x27
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
@@ -135,6 +136,9 @@ struct syna_tcm {
     uint32_t messages, reports, bad_marker, bad_padding, bad_continued, too_long;
     uint32_t rpt_touch, rpt_hbp, rpt_log, rpt_other;
     uint8_t last_header[4];
+    // THIS32: the 0x9f report is Synaptics' struct health_info (ten LE16 fields, 20 bytes).
+    unsigned h_valid, h_grip_count, h_grip_x, h_grip_y, h_scans, h_base_err;
+    unsigned h_freq, h_noise, h_cid, h_shield, h_rst;
 };
 
 // One message into t->code / t->payload. 0, or a negative error (SYNA_ERR_PROTO: not a message, e.g. the controller is not talking).
@@ -192,6 +196,35 @@ static const uint8_t kNormalConfig[SYNA_MAX_CONFIG] = {
 static unsigned le16(const uint8_t *p) {return (unsigned)p[0] | (unsigned)p[1] << 8;}
 static unsigned min_u(unsigned a, unsigned b) {return a < b ? a : b;}
 
+static void s3910_log(const char *format, ...);
+
+/*
+ * THIS32: REPORT_LOG (0x9f) is not text. It carries Synaptics' struct health_info -- ten LE16
+ * fields, the same 20 bytes the vendor's syna_tcm_get_health_info() reads: grip/frequency
+ * counters, baseline errors, the current scan frequency, noise, and a shield / reset reason.
+ * Decoding it says whether the chip is scanning at all and whether it is suppressing touches.
+ */
+static void
+s3910_health(struct syna_tcm *t)
+{
+    if (t->payload_len < 20) return;
+    t->h_valid = 1;
+    t->h_grip_count = le16(t->payload + 0);
+    t->h_grip_x = le16(t->payload + 2);
+    t->h_grip_y = le16(t->payload + 4);
+    t->h_scans = le16(t->payload + 6);
+    t->h_base_err = le16(t->payload + 8);
+    t->h_freq = le16(t->payload + 10);
+    t->h_noise = le16(t->payload + 12);
+    t->h_cid = le16(t->payload + 14);
+    t->h_shield = le16(t->payload + 16);
+    t->h_rst = le16(t->payload + 18);
+    s3910_log("s3910: health grip=%u (%u,%u) scans=%u base_err=%#x freq=%u noise=%u "
+        "cid=%u shield=%#x rst=%#x\n",
+        t->h_grip_count, t->h_grip_x, t->h_grip_y, t->h_scans, t->h_base_err,
+        t->h_freq, t->h_noise, t->h_cid, t->h_shield, t->h_rst);
+}
+
 int syna_recv(struct syna_tcm *t)
 {
     uint8_t *rx = t->rx;
@@ -232,6 +265,7 @@ int syna_recv(struct syna_tcm *t)
     }
     t->payload_len = len;
     ++t->messages;
+    if (t->code == SYNA_REPORT_LOG) s3910_health(t);
     return 0;
 }
 
@@ -357,6 +391,12 @@ int syna_setup(struct syna_tcm *t)
     }
     if ((r = read_config(t))) return r;
     if (!config_has_coordinates(t->config, t->config_len)) return SYNA_ERR_CONFIG;
+    // THIS32: a rezero clears a baseline the chip may have taken while the panel was still coming
+    // up. The vendor does not need it on resume, but a bad baseline would suppress every touch.
+    {
+        const int rezero = syna_command(t, SYNA_CMD_REZERO, NULL, 0);
+        s3910_log("s3910: rezero %s\n", rezero ? "failed" : "ok");
+    }
     // Android's normal mode enables REPORT_LOG, not REPORT_TOUCH: the touch report is enabled by the
     // report config itself, and this is also the first report that makes the chip assert its IRQ.
     const uint8_t report = SYNA_REPORT_LOG;
@@ -1230,7 +1270,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint64_t started, next;
+	uint64_t started, next, next_health;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
@@ -1276,6 +1316,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
+	next_health = started + 30000;
 	for (;;) {
 		uint32_t spins = 0;
 
@@ -1293,6 +1334,13 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 				if (now_ms >= next) {
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
+				}
+				if (now_ms >= next_health) {
+					const uint8_t report = SYNA_REPORT_LOG;
+					const int polled = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &report, 1);
+
+					s3910_log("s3910: health poll %s\n", polled ? "failed" : "sent");
+					next_health = now_ms + 30000;
 				}
 			}
 			delay(poll_us);
