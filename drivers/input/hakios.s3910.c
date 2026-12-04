@@ -72,7 +72,8 @@
 #define SYNA_CMD_SET_TOUCH_REPORT_CONFIG 0x26
 #define SYNA_CMD_SET_DYNAMIC_CONFIG 0x24
 #define SYNA_CMD_GET_DYNAMIC_CONFIG 0x23
-#define SYNA_CMD_REZERO 0x27
+#define SYNA_CMD_GET_BOOT_INFO 0x10
+#define SYNA_CMD_RUN_APPLICATION_FIRMWARE 0x14
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
@@ -349,7 +350,19 @@ static int read_config(struct syna_tcm *t)
 
 int syna_setup(struct syna_tcm *t)
 {
-    int r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
+    int r;
+
+    // THIS35: the vendor probe's reset path (syna_tcm_reset): the first command after the two
+    // resets is GET_BOOT_INFO; because the cached mode is still 0 it then runs the application
+    // firmware (0x14) and reads the boot info once more, then the default report config. Our old
+    // setup sent IDENTIFY first, which is not what a cold boot does.
+    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
+    t->bus.sleep_ms(t->bus.ctx, 100);
+    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    if ((r = read_config(t))) return r;
+
+    r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
     if (r) return r;
     if (t->payload_len < 18) return SYNA_ERR_PROTO;
     t->version = t->payload[0];
@@ -367,7 +380,6 @@ int syna_setup(struct syna_tcm *t)
     if (!t->max_objects) t->max_objects = 10;
     if (t->max_objects > SYNA_MAX_OBJECTS) t->max_objects = SYNA_MAX_OBJECTS;
     if (!t->max_x || !t->max_y) return SYNA_ERR_CONFIG;
-    if ((r = read_config(t))) return r;
 
     // THIS34: the vendor probe's order (operate_mode_switch): fingerprint hold, edge/grip and dark
     // zone, charger, smooth/sensitive; then the normal report config, gesture, 60 Hz and the log
@@ -1080,6 +1092,7 @@ s3910_setup(void)
 	pins_init();
 	pins_to_gpio();                 /* the pins idle before the controller takes them */
 	s3910_reset();
+	s3910_reset();          /* the vendor probe resets in power_control and again in get_chip_info */
 	s3910_log("s3910: after reset irq=%d rst=%d\n", pin_get(PIN_IRQ), pin_get(PIN_RST));
 	pins_to_spi();
 	spi_setup();
@@ -1270,50 +1283,6 @@ s3910_state(const char *tag, uint32_t seconds)
 	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
 }
 
-/* ---- THIS34: TE probe (period, not just a count) ---- */
-
-/*
- * GPIO 40 is the panel's TE EINT in the live DT (dsi_te, pinmux 0x2801). A real TE has a stable
- * period; a floating or undriven pin gives short random runs. Sample it as a GPIO for 200 ms at
- * 100 us, report the edges and the falling-edge gap range, and put the mode back.
- */
-#define PIN_TE 40
-
-static void
-s3910_te_probe(unsigned ms)
-{
-	uint32_t at = GPIO_MODE(PIN_TE);
-	uint32_t original = rd(gpio, at);
-	const unsigned step_us = 100, samples = ms * 1000 / step_us;
-	unsigned edges = 0, last_edge = 0, min_gap = 0, max_gap = 0;
-	bool last;
-
-	pin_mode(PIN_TE, PIN_FUNC_GPIO);
-	pin_dir(PIN_TE, false);
-	last = pin_get(PIN_TE);
-	for (unsigned i = 0; i < samples; i++) {
-		const bool now = pin_get(PIN_TE);
-
-		if (now != last) {
-			if (!now) {              /* a falling edge ends one TE frame */
-				if (edges) {
-					const unsigned gap = i - last_edge;
-
-					if (!min_gap || gap < min_gap) min_gap = gap;
-					if (gap > max_gap) max_gap = gap;
-				}
-				last_edge = i;
-			}
-			++edges;
-			last = now;
-		}
-		delay(step_us);
-	}
-	wr(gpio, at, original);
-	s3910_log("s3910: TE gpio%u edges=%u over %u ms, falling gap %u..%u us, level=%d\n",
-	    PIN_TE, edges, ms, min_gap * step_us, max_gap * step_us, last);
-}
-
 /* ---- the thread that watches the line ---- */
 
 /*
@@ -1370,7 +1339,6 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
-	s3910_te_probe(200);
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
