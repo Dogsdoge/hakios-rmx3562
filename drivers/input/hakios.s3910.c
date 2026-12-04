@@ -81,14 +81,17 @@
 #define SYNA_DC_STIMULUS_FINGERS 0x0a
 #define SYNA_DC_TOUCH_HOLD 0xd4
 #define SYNA_DC_GRIP_ENABLED 0xde
-#define SYNA_DC_DISABLE_NOISE_MITIGATION 0x02
-#define SYNA_DC_INHIBIT_FREQUENCY_SHIFT 0x03
-#define SYNA_DC_REQUESTED_FREQUENCY 0x04
-#define SYNA_DC_NO_BASELINE_RELAXATION 0x08
+#define SYNA_DC_CHARGER_CONNECTED 0x07
 #define SYNA_DC_DARK_ZONE_ENABLE 0xdd
 #define SYNA_DC_GRIP_DARK_ZONE_X 0xdf
 #define SYNA_DC_GRIP_DARK_ZONE_Y 0xe0
 #define SYNA_DC_GRIP_ABS_DARK_X 0xe1
+#define SYNA_DC_GRIP_ABS_DARK_Y 0xe2
+#define SYNA_DC_GRIP_ABS_DARK_SEL 0xe5
+#define SYNA_DC_GRIP_ROATE_TO_HORIZONTAL_LEVEL 0xdc
+#define SYNA_DC_ERROR_PRIORITY 0xd5
+#define SYNA_DC_NOISE_LENGTH 0xd6
+#define SYNA_DC_LOW_TEMP_ENABLE 0xfd
 #define SYNA_REPORT_LOG 0x9f
 #define SYNA_STATUS_IDLE 0x00
 #define SYNA_STATUS_OK 0x01
@@ -135,6 +138,7 @@ struct syna_tcm {
     unsigned dc_gesture, dc_freq, dc_doze;
     unsigned dc_hold, dc_grip, dc_fingers;
     unsigned dc_hsync, dc_lbp;
+    unsigned dc_error, dc_noise, dc_charger, dc_lowtemp;
     // Touch report configuration
     uint8_t config[SYNA_MAX_CONFIG];
     unsigned config_len;
@@ -311,6 +315,14 @@ syna_get_dynamic(struct syna_tcm *t, uint8_t id, unsigned *value)
     return 0;
 }
 
+static void
+syna_dc(struct syna_tcm *t, uint8_t id, unsigned value)
+{
+    uint8_t p[3] = {id, (uint8_t)value, (uint8_t)(value >> 8)};
+
+    (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, p, sizeof p);
+}
+
 static int config_has_coordinates(const uint8_t *c, unsigned n)
 {
     int x = 0, y = 0;
@@ -357,34 +369,36 @@ int syna_setup(struct syna_tcm *t)
     if (!t->max_x || !t->max_y) return SYNA_ERR_CONFIG;
     if ((r = read_config(t))) return r;
 
-    // The vendor's syna_tcm_normal_mode(): leave wakeup-gesture mode, then install the normal touch layout. The chip's
-    // stored default config is kept only as a fallback, because enabling REPORT_TOUCH on it produced no reports.
-    {
-        const uint8_t no_gesture[3] = {SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0, 0};
-        const uint8_t report_60hz[3] = {SYNA_DC_SET_REPORT_FRE, 1, 0};
-        const uint8_t no_touch_hold[3] = {SYNA_DC_TOUCH_HOLD, 0, 0};
-        const uint8_t no_grip[3] = {SYNA_DC_GRIP_ENABLED, 0, 0};
-        const uint8_t no_hsync[3] = {SYNA_DC_DISABLE_HSYNC, 1, 0};
-        const uint8_t no_doze[3] = {SYNA_DC_NO_DOZE, 1, 0};
-        const uint8_t lbp_mode[3] = {SYNA_DC_CONTROL_LBP_HBP, 2, 0};   // 2 = LBP, 1 = HBP
+    // THIS34: the vendor probe's order (operate_mode_switch): fingerprint hold, edge/grip and dark
+    // zone, charger, smooth/sensitive; then the normal report config, gesture, 60 Hz and the log
+    // report. The extra hsync/no-doze/LBP writes are gone: Android never makes them, and the chip's
+    // own defaults are what its working boot runs with.
+    syna_dc(t, SYNA_DC_TOUCH_HOLD, 0);
+    syna_dc(t, SYNA_DC_GRIP_ENABLED, 1);
+    syna_dc(t, SYNA_DC_DARK_ZONE_ENABLE, 5);
+    syna_dc(t, SYNA_DC_GRIP_DARK_ZONE_X, 0x24);
+    syna_dc(t, SYNA_DC_GRIP_DARK_ZONE_Y, 0xf5);
+    syna_dc(t, SYNA_DC_GRIP_ABS_DARK_X, 10);
+    syna_dc(t, SYNA_DC_GRIP_ABS_DARK_Y, 10);
+    syna_dc(t, SYNA_DC_GRIP_ABS_DARK_SEL, 0);
+    syna_dc(t, SYNA_DC_GRIP_ROATE_TO_HORIZONTAL_LEVEL, 0);
+    syna_dc(t, SYNA_DC_CHARGER_CONNECTED, 0);
+    syna_dc(t, SYNA_DC_ERROR_PRIORITY, 0);
+    syna_dc(t, SYNA_DC_NOISE_LENGTH, 0);
+    syna_dc(t, SYNA_DC_LOW_TEMP_ENABLE, 0);
 
-        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_gesture, sizeof no_gesture);
-        // The vendor's syna_report_refresh_switch() sends this in normal mode; the chip otherwise keeps the
-        // report rate it was left with (0 before Android's own normal mode), and reports nothing.
-        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, report_60hz, sizeof report_60hz);
-        // Android's syna_tcm_enable_fingerprint(0) clears touch-hold; leaving it set can hold touch reports.
-        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_touch_hold, sizeof no_touch_hold);
-        // THIS27 showed the report engine alive (0x9f log reports) but no 0x11 touch report; turn the grip
-        // filter off as well, so a default/blank grip zone cannot swallow the touch.
-        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_grip, sizeof no_grip);
-        // THIS29: iOS gives the chip no display TE/HSYNC; let it scan on its own and stay out of doze.
-        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_hsync, sizeof no_hsync);
-        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, no_doze, sizeof no_doze);
-        // The new HBP driver documents 2 as LBP (the touch report 0x11 mode) and 1 as HBP (0x23); ask for
-        // LBP explicitly so the code statistics below say whether the firmware honours it.
-        (void)syna_get_dynamic(t, SYNA_DC_CONTROL_LBP_HBP, &t->dc_lbp);
-        (void)syna_command(t, SYNA_CMD_SET_DYNAMIC_CONFIG, lbp_mode, sizeof lbp_mode);
+    if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
+        t->config_replaced = 1;
+        if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
     }
+    if ((r = read_config(t))) return r;
+    if (!config_has_coordinates(t->config, t->config_len)) return SYNA_ERR_CONFIG;
+
+    syna_dc(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0);
+    syna_dc(t, SYNA_DC_SET_REPORT_FRE, 0);       // the vendor's 60 Hz maps to 0, not 1
+
+    const uint8_t report = SYNA_REPORT_LOG;
+    r = syna_command(t, SYNA_CMD_ENABLE_REPORT, &report, 1);
     (void)syna_get_dynamic(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, &t->dc_gesture);
     (void)syna_get_dynamic(t, SYNA_DC_SET_REPORT_FRE, &t->dc_freq);
     (void)syna_get_dynamic(t, SYNA_DC_NO_DOZE, &t->dc_doze);
@@ -393,22 +407,11 @@ int syna_setup(struct syna_tcm *t)
     (void)syna_get_dynamic(t, SYNA_DC_STIMULUS_FINGERS, &t->dc_fingers);
     (void)syna_get_dynamic(t, SYNA_DC_DISABLE_HSYNC, &t->dc_hsync);
     (void)syna_get_dynamic(t, SYNA_DC_CONTROL_LBP_HBP, &t->dc_lbp);
-    if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
-        t->config_replaced = 1;
-        if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
-    }
-    if ((r = read_config(t))) return r;
-    if (!config_has_coordinates(t->config, t->config_len)) return SYNA_ERR_CONFIG;
-    // THIS32: a rezero clears a baseline the chip may have taken while the panel was still coming
-    // up. The vendor does not need it on resume, but a bad baseline would suppress every touch.
-    {
-        const int rezero = syna_command(t, SYNA_CMD_REZERO, NULL, 0);
-        s3910_log("s3910: rezero %s\n", rezero ? "failed" : "ok");
-    }
-    // Android's normal mode enables REPORT_LOG, not REPORT_TOUCH: the touch report is enabled by the
-    // report config itself, and this is also the first report that makes the chip assert its IRQ.
-    const uint8_t report = SYNA_REPORT_LOG;
-    return syna_command(t, SYNA_CMD_ENABLE_REPORT, &report, 1);
+    (void)syna_get_dynamic(t, SYNA_DC_ERROR_PRIORITY, &t->dc_error);
+    (void)syna_get_dynamic(t, SYNA_DC_NOISE_LENGTH, &t->dc_noise);
+    (void)syna_get_dynamic(t, SYNA_DC_CHARGER_CONNECTED, &t->dc_charger);
+    (void)syna_get_dynamic(t, SYNA_DC_LOW_TEMP_ENABLE, &t->dc_lowtemp);
+    return r;
 }
 
 // Bits [offset, offset + bits) of the payload, least significant first, bytes in order.
@@ -1103,9 +1106,10 @@ s3910_setup(void)
 	    tcm.config[0], tcm.config[1], tcm.config[2], tcm.config[3], tcm.config[4],
 	    tcm.config[5], tcm.config[6], tcm.config[7]);
 	s3910_log("s3910: dc gesture=%u freq=%u no-doze=%u hold=%u grip=%u fingers=%u "
-	    "disable-hsync=%u lbp=%u\n",
+	    "disable-hsync=%u lbp=%u error=%u noise=%u charger=%u low-temp=%u\n",
 	    tcm.dc_gesture, tcm.dc_freq, tcm.dc_doze, tcm.dc_hold, tcm.dc_grip,
-	    tcm.dc_fingers, tcm.dc_hsync, tcm.dc_lbp);
+	    tcm.dc_fingers, tcm.dc_hsync, tcm.dc_lbp, tcm.dc_error, tcm.dc_noise,
+	    tcm.dc_charger, tcm.dc_lowtemp);
 	s3910_log("s3910: reports so far touch=%u hbp=%u log=%u other=%u\n",
 	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
 	return true;
@@ -1266,12 +1270,12 @@ s3910_state(const char *tag, uint32_t seconds)
 	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
 }
 
-/* ---- THIS33: TE probe and the phase matrix ---- */
+/* ---- THIS34: TE probe (period, not just a count) ---- */
 
 /*
- * The panel's TE is the display sync the S3910 may be waiting for. GPIO 40 is the TE EINT in the
- * live DT (dsi_te, pinmux 0x2801); sample it as a GPIO for half a second, then put the mode back.
- * Edges > 0 means the panel is driving TE while iOS draws.
+ * GPIO 40 is the panel's TE EINT in the live DT (dsi_te, pinmux 0x2801). A real TE has a stable
+ * period; a floating or undriven pin gives short random runs. Sample it as a GPIO for 200 ms at
+ * 100 us, report the edges and the falling-edge gap range, and put the mode back.
  */
 #define PIN_TE 40
 
@@ -1280,73 +1284,34 @@ s3910_te_probe(unsigned ms)
 {
 	uint32_t at = GPIO_MODE(PIN_TE);
 	uint32_t original = rd(gpio, at);
-	unsigned edges = 0;
+	const unsigned step_us = 100, samples = ms * 1000 / step_us;
+	unsigned edges = 0, last_edge = 0, min_gap = 0, max_gap = 0;
 	bool last;
 
 	pin_mode(PIN_TE, PIN_FUNC_GPIO);
 	pin_dir(PIN_TE, false);
 	last = pin_get(PIN_TE);
-	for (unsigned i = 0; i < ms; i++) {
-		for (unsigned j = 0; j < 20; j++) {
-			const bool now = pin_get(PIN_TE);
+	for (unsigned i = 0; i < samples; i++) {
+		const bool now = pin_get(PIN_TE);
 
-			if (now != last) {
-				++edges;
-				last = now;
+		if (now != last) {
+			if (!now) {              /* a falling edge ends one TE frame */
+				if (edges) {
+					const unsigned gap = i - last_edge;
+
+					if (!min_gap || gap < min_gap) min_gap = gap;
+					if (gap > max_gap) max_gap = gap;
+				}
+				last_edge = i;
 			}
-			delay(50);
+			++edges;
+			last = now;
 		}
+		delay(step_us);
 	}
 	wr(gpio, at, original);
-	s3910_log("s3910: TE gpio%u edges=%u over %u ms, level=%d\n",
-	    PIN_TE, edges, ms, last);
-}
-
-static void
-s3910_dc(uint8_t id, unsigned value)
-{
-	uint8_t p[3] = {id, (uint8_t)value, (uint8_t)(value >> 8)};
-
-	(void)syna_command(&tcm, SYNA_CMD_SET_DYNAMIC_CONFIG, p, sizeof p);
-}
-
-static void
-s3910_phase(unsigned phase)
-{
-	const uint8_t touch_report = SYNA_REPORT_TOUCH;
-
-	switch (phase) {
-	case 1:
-		s3910_dc(SYNA_DC_SET_REPORT_FRE, 0);
-		(void)syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &touch_report, 1);
-		s3910_log("s3910: phase 1: 60 Hz report rate + ENABLE_REPORT(0x11)\n");
-		break;
-	case 2:
-		s3910_dc(SYNA_DC_DISABLE_NOISE_MITIGATION, 1);
-		s3910_dc(SYNA_DC_INHIBIT_FREQUENCY_SHIFT, 1);
-		s3910_dc(SYNA_DC_NO_BASELINE_RELAXATION, 1);
-		s3910_log("s3910: phase 2: noise mitigation off, frequency shift inhibited, "
-		    "baseline relaxation off\n");
-		break;
-	case 3:
-		s3910_dc(SYNA_DC_GRIP_ENABLED, 1);
-		s3910_dc(SYNA_DC_DARK_ZONE_ENABLE, 5);
-		s3910_dc(SYNA_DC_GRIP_DARK_ZONE_X, 0x24);
-		s3910_dc(SYNA_DC_GRIP_DARK_ZONE_Y, 0xf5);
-		s3910_dc(SYNA_DC_GRIP_ABS_DARK_X, 0x0a);
-		s3910_log("s3910: phase 3: grip 1 + Android dark zone\n");
-		break;
-	case 4:
-		s3910_dc(SYNA_DC_DISABLE_HSYNC, 0);
-		s3910_dc(SYNA_DC_REQUESTED_FREQUENCY, 60);
-		s3910_log("s3910: phase 4: HSYNC input enabled, requested frequency 60\n");
-		break;
-	case 5:
-		s3910_dc(SYNA_DC_NO_DOZE, 0);
-		s3910_dc(SYNA_DC_CONTROL_LBP_HBP, 2);
-		s3910_log("s3910: phase 5: doze default, LBP 2\n");
-		break;
-	}
+	s3910_log("s3910: TE gpio%u edges=%u over %u ms, falling gap %u..%u us, level=%d\n",
+	    PIN_TE, edges, ms, min_gap * step_us, max_gap * step_us, last);
 }
 
 /* ---- the thread that watches the line ---- */
@@ -1361,8 +1326,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint64_t started, next, next_phase;
-	unsigned phase = 0;
+	uint64_t started, next;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
@@ -1406,10 +1370,9 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
-	s3910_te_probe(500);
+	s3910_te_probe(200);
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
-	next_phase = started + 20000;
 	for (;;) {
 		uint32_t spins = 0;
 
@@ -1428,11 +1391,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
 				}
-				if (now_ms >= next_phase && phase < 5) {
-					++phase;
-					s3910_phase(phase);
-					next_phase = now_ms + 20000;
-				}
+
 			}
 			delay(poll_us);
 		}
