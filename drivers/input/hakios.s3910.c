@@ -1150,7 +1150,7 @@ picture_y(uint32_t y)
 static bool down[MAX_FINGERS];
 static unsigned reports, touches;
 static uint32_t last_x, last_y;
-static uint32_t irq_lows;
+static uint32_t irq_lows, irq_falls, irq_rises;
 
 /*
  * A report turned into what /dev/redwood-touch wants: a landing and a lifting of its own rather than
@@ -1202,46 +1202,20 @@ report(void)
 }
 
 /*
- * THIS27: sample the line the chip asserts, at 100 us, and read once even while it looks idle.
- * Android drives this line through an EINT and a threaded handler; polling every 8 ms is the one
- * host-side difference left that could miss a short report pulse. A read with nothing waiting is
- * harmless for a diagnostic (it shows as a bad marker), and a valid header here proves the chip
- * had data the main loop would otherwise never see.
+ * THIS30: xaga's Novatek bring-up learned that the interrupt line can pulse for less than the
+ * driver's sampling gap, and that a spin loop is the only sampler fast enough to see every edge.
+ * The xaga commit "touching the screen now works" records the same measurement: Android's EINT
+ * counted thirty-five thousand edges while a 100 us sampler saw a line that never moved. Count
+ * the edges here, and read only when the line is actually asserted.
  */
 static void
-s3910_irq_watch(uint32_t ms, const char *tag)
+s3910_state(const char *tag, uint32_t seconds)
 {
-	uint32_t last = pin_get(PIN_IRQ), falls = 0, rises = 0, lows = 0;
-
-	for (uint32_t i = 0; i < ms * 10; i++) {
-		uint32_t now = pin_get(PIN_IRQ);
-
-		if (last && !now) {
-			falls++;
-		}
-		if (!last && now) {
-			rises++;
-		}
-		if (!now) {
-			lows++;
-		}
-		last = now;
-		delay(100);
-	}
-	s3910_log("s3910: irq %s %u ms: falls=%u rises=%u low=%u\n", tag, ms, falls, rises, lows);
-}
-
-static void
-s3910_probe_once(const char *tag)
-{
-	int r = syna_recv(&tcm);
-
-	s3910_log("s3910: idle probe %s: r=%d code=%#x len=%u head %02x %02x %02x %02x\n",
-	    tag, r, tcm.code, tcm.payload_len, tcm.last_header[0], tcm.last_header[1],
-	    tcm.last_header[2], tcm.last_header[3]);
-	if (r == 0 && tcm.code == SYNA_REPORT_TOUCH && syna_parse_touch(&tcm) == 0) {
-		report();
-	}
+	s3910_log("s3910: t=%us %s irq=%s falls=%u rises=%u lows=%u messages=%u bad=%u "
+	    "reports=%u codes touch=%u hbp=%u log=%u other=%u\n",
+	    seconds, tag, pin_get(PIN_IRQ) ? "idle" : "asserted",
+	    irq_falls, irq_rises, irq_lows, tcm.messages, tcm.bad_marker, reports,
+	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
 }
 
 /* ---- the thread that watches the line ---- */
@@ -1254,13 +1228,19 @@ s3910_probe_once(const char *tag)
 static void
 s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint32_t poll_us = 500;
+	uint32_t poll_us = 50;
+	uint32_t setup_delay_ms = 10000;
+	uint64_t started, next;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
+	PE_parse_boot_argn("touch_setup_delay_ms", &setup_delay_ms, sizeof(setup_delay_ms));
 	PE_parse_boot_argn("fbfit", &fit, sizeof(fit));
-	if (poll_us < 250 || poll_us > 100000) {
-		poll_us = 500;
+	if (poll_us < 10 || poll_us > 100000) {
+		poll_us = 50;
+	}
+	if (setup_delay_ms > 60000) {
+		setup_delay_ms = 60000;
 	}
 
 	spi = ml_io_map(SPI2_PHYS, SPI2_SIZE);
@@ -1272,6 +1252,17 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			delay(1000000);
 		}
 	}
+	/*
+	 * THIS30: the Android driver runs its normal mode after the display is up (its log shows
+	 * normal mode at 7.5 s and 12.2 s, after panel probe). This thread starts about 0.2 s into
+	 * the kernel, so it was configuring the chip before backboardd had even opened the panel.
+	 * Give the display time to come up; the boot arg makes the delay tunable without a rebuild.
+	 */
+	if (setup_delay_ms) {
+		s3910_log("s3910: waiting %u ms for the display before bringing the chip up\n",
+		    setup_delay_ms);
+		delay(setup_delay_ms * 1000);
+	}
 	if (!s3910_setup()) {
 		s3910_log("s3910: the chip did not come up; the touch screen stays silent\n");
 		/*
@@ -1282,15 +1273,31 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			delay(1000000);
 		}
 	}
-	s3910_log("s3910: the touch screen's interrupt line is looked at every %u us\n", poll_us);
-	delay(1000000);
-	s3910_irq_watch(200, "at 1s");
-	s3910_probe_once("at 1s");
-	delay(3000000);
-	s3910_irq_watch(200, "at 5s");
-	s3910_probe_once("at 5s");
+	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
+	started = s3910_bus_now_ms();
+	next = started + 10000;
+	for (;;) {
+		uint32_t spins = 0;
 
-	for (unsigned tick = 1;; tick++) {
+		/*
+		 * The wait for an assertion is the sampler. Sleeping 500 us after each pass, as
+		 * THIS27/28 did, misses a pulse shorter than the sleep; the xaga driver made the
+		 * same change for the same reason.
+		 */
+		while (pin_get(PIN_IRQ)) {
+			if (++spins >= 1000) {
+				uint64_t now_ms;
+
+				spins = 0;
+				now_ms = s3910_bus_now_ms();
+				if (now_ms >= next) {
+					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
+					next = now_ms + 10000;
+				}
+			}
+			delay(poll_us);
+		}
+		irq_falls++;
 		/*
 		 * Nothing is read while the line is high: reading one that has nothing to say puts
 		 * its side of the bus out of step, and then the next real report cannot be read
@@ -1302,7 +1309,11 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			irq_lows++;
 			error = syna_recv(&tcm);
 			if (error) {
-				/* Out of step with the chip: let the next assertion start afresh. */
+				/*
+				 * Out of step with the chip: let the next assertion start afresh,
+				 * but do not hammer a line that is stuck low.
+				 */
+				delay(1000);
 				break;
 			}
 			if (tcm.code == SYNA_REPORT_TOUCH) {
@@ -1311,21 +1322,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
-		if (tick % (10 * (1000000 / poll_us)) == 0) {
-			s3910_log("s3910: t=%us irq=%s lows=%u messages=%u bad=%u reports=%u "
-			    "codes touch=%u hbp=%u log=%u other=%u\n",
-			    tick / (1000000 / poll_us), pin_get(PIN_IRQ) ? "idle" : "asserted",
-			    irq_lows, tcm.messages, tcm.bad_marker, reports,
-			    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
-		}
-		if (tick % (60 * (1000000 / poll_us)) == 0) {
-			s3910_log("s3910: so far %u reports and %u finger positions, the last at %u, %u; "
-			    "the interrupt line is %s; %u messages, %u bad markers; %u transfers the "
-			    "controller would not finish\n",
-			    reports, touches, last_x, last_y, pin_get(PIN_IRQ) ? "idle" : "asserted",
-			    tcm.messages, tcm.bad_marker, stalls);
-		}
-		delay(poll_us);
+		irq_rises++;
 	}
 }
 
