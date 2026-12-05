@@ -76,6 +76,7 @@
 #define SYNA_CMD_GET_BOOT_INFO 0x10
 #define SYNA_CMD_RUN_APPLICATION_FIRMWARE 0x14
 #define SYNA_CMD_EXIT_DEEP_SLEEP 0x2d
+#define SYNA_CMD_PRODUCTION_TEST 0x2a
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
@@ -99,6 +100,10 @@
 #define SYNA_DC_GRIP_SUPPRESSION_ENABLED 0x0b
 #define SYNA_DC_FREQUENCE_HOPPING 0xd2
 #define SYNA_DC_GESTURE_MASK 0xfe
+#define SYNA_TEST_RAW_CAP 0x16
+#define SYNA_TEST_FULLRAW_CAP 0x05
+#define SYNA_TEST_DELTA_NOISE 0x0a
+#define SYNA_TEST_HYBRIDRAW_CAP 0x12
 #define SYNA_REPORT_DELTA 0x12
 #define SYNA_REPORT_RAW 0x13
 #define SYNA_REPORT_LOG 0x9f
@@ -187,6 +192,7 @@ int syna_parse_touch(struct syna_tcm *t);
 #define PADDING 0x5a
 #define HEADER 4u
 #define RESPONSE_MS 1000u
+#define RESPONSE_TEST_MS 6000u
 #define POLL_MS 15u
 
 // Touch report configuration op codes (each but the structural ones is followed by its bit width).
@@ -330,7 +336,8 @@ int syna_command(struct syna_tcm *t, uint8_t opcode, const uint8_t *payload, uns
     t->cmd[2] = (uint8_t)(len >> 8);
     if (len) memcpy(t->cmd + 3, payload, len);
     if (t->bus.write(t->bus.ctx, t->cmd, len + 3)) return SYNA_ERR_BUS;
-    const uint64_t deadline = t->bus.now_ms(t->bus.ctx) + RESPONSE_MS;
+    const uint64_t deadline = t->bus.now_ms(t->bus.ctx) +
+        (opcode == SYNA_CMD_PRODUCTION_TEST ? RESPONSE_TEST_MS : RESPONSE_MS);
     do {
         t->bus.sleep_ms(t->bus.ctx, POLL_MS);
         const int r = syna_recv(t);
@@ -338,6 +345,7 @@ int syna_command(struct syna_tcm *t, uint8_t opcode, const uint8_t *payload, uns
         if (r) return r;
         if (t->code == SYNA_REPORT_IDENTIFY &&
             (opcode == SYNA_CMD_IDENTIFY || opcode == SYNA_CMD_GET_BOOT_INFO)) return 0;
+        if (opcode == SYNA_CMD_PRODUCTION_TEST && t->code >= SYNA_REPORT_IDENTIFY) return 0;
         if (t->code >= SYNA_REPORT_IDENTIFY) continue;   // a report, not the response
         if (t->code == SYNA_STATUS_OK) return 0;
         if (t->code == SYNA_STATUS_IDLE || t->code == SYNA_STATUS_BUSY) continue;
@@ -1429,6 +1437,40 @@ s3910_raw_window(const char *tag, uint32_t ms)
 	syna_dc(&tcm, SYNA_DC_NO_DOZE, 0);
 }
 
+/*
+ * THIS47: the vendor's production test (CMD_PRODUCTION_TEST 0x2a, one test-code byte)
+ * forces the AFE to measure without the normal scan.  TYPE_RAW_CAP/FULLRAW_CAP return
+ * the mutual/full raw image, TYPE_DELTA_NOISE the signed delta.  If these are live while
+ * the 0x13 report is a fixed fill, the AFE is alive and the scan engine is gated; if they
+ * are the same fill/error, the AFE itself is not converting.
+ */
+static void
+s3910_prod_test(const char *tag, uint8_t code, int is_signed)
+{
+	uint8_t out = code;
+	const int rc = syna_command(&tcm, SYNA_CMD_PRODUCTION_TEST, &out, 1);
+	uint32_t hash = 2166136261u, nz = 0;
+	int32_t lo = 0x7fffffff, hi = -0x7fffffff;
+	const unsigned values = tcm.payload_len / 2;
+
+	s3910_log("s3910: prod %s (%#x): rc=%d len=%u head=%02x %02x %02x %02x\n",
+	    tag, code, rc, tcm.payload_len, tcm.payload[0], tcm.payload[1],
+	    tcm.payload[2], tcm.payload[3]);
+	if (rc || tcm.payload_len < 2) return;
+	for (unsigned i = 0; i + 1 < tcm.payload_len; i += 2) {
+		const uint16_t u = (uint16_t)le16(tcm.payload + i);
+		const int32_t v = is_signed ? (int16_t)u : (int32_t)u;
+
+		hash = (hash ^ tcm.payload[i]) * 16777619u;
+		hash = (hash ^ tcm.payload[i + 1]) * 16777619u;
+		if (u) ++nz;
+		if (v < lo) lo = v;
+		if (v > hi) hi = v;
+	}
+	s3910_log("s3910: prod %s: values=%u hash=%08x min=%d max=%d nz=%u\n",
+	    tag, values, hash, (int)lo, (int)hi, nz);
+}
+
 /* ---- the thread that watches the line ---- */
 
 /*
@@ -1515,6 +1557,11 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		s3910_raw_window("wake", 5000);
 	}
+	s3910_prod_test("rawcap", SYNA_TEST_RAW_CAP, 0);
+	s3910_prod_test("fullraw", SYNA_TEST_FULLRAW_CAP, 0);
+	s3910_prod_test("hybridraw", SYNA_TEST_HYBRIDRAW_CAP, 0);
+	s3910_prod_test("delta", SYNA_TEST_DELTA_NOISE, 1);
+	s3910_raw_window("posttest", 5000);
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
