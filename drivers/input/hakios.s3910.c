@@ -391,11 +391,15 @@ int syna_setup(struct syna_tcm *t)
     // resets is GET_BOOT_INFO; because the cached mode is still 0 it then runs the application
     // firmware (0x14) and reads the boot info once more, then the default report config. Our old
     // setup sent IDENTIFY first, which is not what a cold boot does.
-    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    /*
+     * THIS44: the mainline S3908 driver's minimal start -- one reset, RUN_APPLICATION_FIRMWARE
+     * as the very first command, then the identify and the application info. No GET_BOOT_INFO
+     * before or after, no GET_TOUCH_REPORT_CONFIG first, and no second reset. The Android vendor
+     * sequence (which this driver followed) does all of those; the raw image is frozen either
+     * way, so this tests whether the early sequence itself is what keeps the scan off.
+     */
     (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
     t->bus.sleep_ms(t->bus.ctx, 100);
-    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
-    if ((r = read_config(t))) return r;
 
     r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
     if (r) return r;
@@ -1136,8 +1140,7 @@ s3910_setup(void)
 	s3910_rails_on();
 	pins_init();
 	pins_to_gpio();                 /* the pins idle before the controller takes them */
-	s3910_reset();
-	s3910_reset();          /* the vendor probe resets in power_control and again in get_chip_info */
+	s3910_reset();          /* THIS44: one reset, as the mainline S3908 driver does */
 	s3910_log("s3910: after reset irq=%d rst=%d\n", pin_get(PIN_IRQ), pin_get(PIN_RST));
 	pins_to_spi();
 	spi_setup();
@@ -1437,24 +1440,6 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		s3910_log("s3910: the vendor configuration failed; the raw image was still sampled\n");
 	}
 	s3910_raw_window("post", 5000);
-	/*
-	 * THIS43: the working XNU drivers (Pagani, mainline S3908) enable a report as part of their
-	 * start; the Android experiment showed DISABLE_REPORT(0x11) stops touch. Nothing here has
-	 * ever enabled the touch report after the vendor config, so do it, sample the raw image one
-	 * more time, and leave the report on for the touch loop.
-	 */
-	{
-		const uint8_t touch = SYNA_REPORT_TOUCH;
-		const int tr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &touch, 1);
-
-		s3910_log("s3910: touch report 0x11: %s (%d)\n", tr ? "refused" : "enabled", tr);
-	}
-	s3910_raw_window("post2", 5000);
-	{
-		const uint8_t touch = SYNA_REPORT_TOUCH;
-
-		(void)syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &touch, 1);
-	}
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
