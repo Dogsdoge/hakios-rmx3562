@@ -1437,6 +1437,24 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		s3910_log("s3910: the vendor configuration failed; the raw image was still sampled\n");
 	}
 	s3910_raw_window("post", 5000);
+	/*
+	 * THIS43: the working XNU drivers (Pagani, mainline S3908) enable a report as part of their
+	 * start; the Android experiment showed DISABLE_REPORT(0x11) stops touch. Nothing here has
+	 * ever enabled the touch report after the vendor config, so do it, sample the raw image one
+	 * more time, and leave the report on for the touch loop.
+	 */
+	{
+		const uint8_t touch = SYNA_REPORT_TOUCH;
+		const int tr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &touch, 1);
+
+		s3910_log("s3910: touch report 0x11: %s (%d)\n", tr ? "refused" : "enabled", tr);
+	}
+	s3910_raw_window("post2", 5000);
+	{
+		const uint8_t touch = SYNA_REPORT_TOUCH;
+
+		(void)syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &touch, 1);
+	}
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
