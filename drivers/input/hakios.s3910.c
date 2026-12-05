@@ -75,6 +75,7 @@
 #define SYNA_CMD_GET_DYNAMIC_CONFIG 0x23
 #define SYNA_CMD_GET_BOOT_INFO 0x10
 #define SYNA_CMD_RUN_APPLICATION_FIRMWARE 0x14
+#define SYNA_CMD_EXIT_DEEP_SLEEP 0x2d
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
@@ -94,6 +95,10 @@
 #define SYNA_DC_ERROR_PRIORITY 0xd5
 #define SYNA_DC_NOISE_LENGTH 0xd6
 #define SYNA_DC_LOW_TEMP_ENABLE 0xfd
+#define SYNA_DC_REZERO_ON_EXIT_DEEP_SLEEP 0x06
+#define SYNA_DC_GRIP_SUPPRESSION_ENABLED 0x0b
+#define SYNA_DC_FREQUENCE_HOPPING 0xd2
+#define SYNA_DC_GESTURE_MASK 0xfe
 #define SYNA_REPORT_DELTA 0x12
 #define SYNA_REPORT_RAW 0x13
 #define SYNA_REPORT_LOG 0x9f
@@ -331,7 +336,8 @@ int syna_command(struct syna_tcm *t, uint8_t opcode, const uint8_t *payload, uns
         const int r = syna_recv(t);
         if (r == SYNA_ERR_PROTO) continue;          // the controller is not talking yet
         if (r) return r;
-        if (t->code == SYNA_REPORT_IDENTIFY && opcode == SYNA_CMD_IDENTIFY) return 0;
+        if (t->code == SYNA_REPORT_IDENTIFY &&
+            (opcode == SYNA_CMD_IDENTIFY || opcode == SYNA_CMD_GET_BOOT_INFO)) return 0;
         if (t->code >= SYNA_REPORT_IDENTIFY) continue;   // a report, not the response
         if (t->code == SYNA_STATUS_OK) return 0;
         if (t->code == SYNA_STATUS_IDLE || t->code == SYNA_STATUS_BUSY) continue;
@@ -385,16 +391,24 @@ static int read_config(struct syna_tcm *t)
 
 int syna_setup(struct syna_tcm *t)
 {
-    int r;
+    int r, boot;
 
     // THIS35: the vendor probe's reset path (syna_tcm_reset): the first command after the two
     // resets is GET_BOOT_INFO; because the cached mode is still 0 it then runs the application
     // firmware (0x14) and reads the boot info once more, then the default report config. Our old
     // setup sent IDENTIFY first, which is not what a cold boot does.
-    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    boot = syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    if (boot == 0 && t->payload_len >= 10)
+        s3910_log("s3910: boot info status=%#x last_reset=%#x\n", t->payload[1], t->payload[9]);
+    else
+        s3910_log("s3910: boot info rc=%d len=%u\n", boot, t->payload_len);
     (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
     t->bus.sleep_ms(t->bus.ctx, 100);
-    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    boot = syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    if (boot == 0 && t->payload_len >= 10)
+        s3910_log("s3910: boot info2 status=%#x last_reset=%#x\n", t->payload[1], t->payload[9]);
+    else
+        s3910_log("s3910: boot info2 rc=%d len=%u\n", boot, t->payload_len);
     if ((r = read_config(t))) return r;
 
     r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
@@ -415,6 +429,10 @@ int syna_setup(struct syna_tcm *t)
     if (!t->max_objects) t->max_objects = 10;
     if (t->max_objects > SYNA_MAX_OBJECTS) t->max_objects = SYNA_MAX_OBJECTS;
     if (!t->max_x || !t->max_y) return SYNA_ERR_CONFIG;
+    s3910_log("s3910: app info ver=%u status=%u cfg=%u payload=%u rows=%u cols=%u hybrid=%u buttons=%u\n",
+        le16(t->payload + 0), le16(t->payload + 2), le16(t->payload + 12),
+        le16(t->payload + 14), le16(t->payload + 40), le16(t->payload + 42),
+        le16(t->payload + 44), le16(t->payload + 38));
 
     // THIS42: the scan is sampled here, before any of the vendor configuration, so the log says
     // whether the chip was already not scanning when it reached application mode or whether one
@@ -440,9 +458,13 @@ int syna_config(struct syna_tcm *t)
     syna_dc(t, SYNA_DC_GRIP_ABS_DARK_SEL, 0);
     syna_dc(t, SYNA_DC_GRIP_ROATE_TO_HORIZONTAL_LEVEL, 0);
     syna_dc(t, SYNA_DC_CHARGER_CONNECTED, 0);
-    syna_dc(t, SYNA_DC_ERROR_PRIORITY, 0);
-    syna_dc(t, SYNA_DC_NOISE_LENGTH, 0);
+    syna_dc(t, SYNA_DC_ERROR_PRIORITY, 64);
+    syna_dc(t, SYNA_DC_NOISE_LENGTH, 40);
     syna_dc(t, SYNA_DC_LOW_TEMP_ENABLE, 0);
+    syna_dc(t, SYNA_DC_REZERO_ON_EXIT_DEEP_SLEEP, 1);
+    syna_dc(t, SYNA_DC_GRIP_SUPPRESSION_ENABLED, 1);
+    syna_dc(t, SYNA_DC_FREQUENCE_HOPPING, 255);
+    syna_dc(t, SYNA_DC_GESTURE_MASK, 0xffff);
 
     if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
@@ -450,6 +472,7 @@ int syna_config(struct syna_tcm *t)
     }
     if ((r = read_config(t))) return r;
     if (!config_has_coordinates(t->config, t->config_len)) return SYNA_ERR_CONFIG;
+    (void)syna_command(t, SYNA_CMD_GET_APP_INFO, NULL, 0);
 
     syna_dc(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0);
     syna_dc(t, SYNA_DC_SET_REPORT_FRE, 0);       // the vendor's 60 Hz maps to 0, not 1
@@ -659,7 +682,8 @@ s3910_rails_on(void)
 			rail_write(VMC_EN_REG, (uint8_t)(vmc_en | 0x1));
 		}
 	}
-	delay(10000);
+	s3910_log("s3910: rails settle 200 ms before reset (Pagani/Ace-6 timing)\n");
+	delay(200000);
 
 	if (rail_read(VTP_EN_REG, &vtp_en) && rail_read(VTP_VOSEL_REG, &vtp_sel) &&
 	    rail_read(VMC_EN_REG, &vmc_en) && rail_read(VMC_VOSEL_REG, &vmc_sel)) {
@@ -720,6 +744,10 @@ wr(vm_offset_t base, uint32_t at, uint32_t value)
 #define GPIO_DIN(group)         (0x200 + 0x10 * (group))
 #define GPIO_MODE(pin)          (0x300 + ((pin) / 8) * 0x10)
 #define GPIO_MODE_SHIFT(pin)    (((pin) % 8) * 4)
+#define GPIO_DRV(pin)           (0x500 + ((pin) / 8) * 0x10)
+#define GPIO_DRV_SHIFT(pin)     (((pin) % 8) * 4)
+#define GPIO_PUPD(pin)          (0x600 + ((pin) / 8) * 0x10)
+#define GPIO_PUPD_SHIFT(pin)    (((pin) % 8) * 2)
 #define GPIO_GROUP(pin)         ((pin) / 32)
 #define GPIO_BIT(pin)           (1u << ((pin) % 32))
 
@@ -781,7 +809,17 @@ static void
 pins_to_spi(void)
 {
 	for (unsigned i = 0; i < sizeof spi_pins / sizeof spi_pins[0]; i++) {
-		pin_mode(spi_pins[i], PIN_FUNC_SPI);
+		const unsigned pin = spi_pins[i];
+		uint32_t at, value;
+
+		pin_mode(pin, PIN_FUNC_SPI);
+		at = GPIO_DRV(pin);
+		value = rd(gpio, at);
+		wr(gpio, at, (value & ~(0xfu << GPIO_DRV_SHIFT(pin))) |
+		    (6u << GPIO_DRV_SHIFT(pin)));
+		at = GPIO_PUPD(pin);
+		value = rd(gpio, at);
+		wr(gpio, at, value & ~(0x3u << GPIO_PUPD_SHIFT(pin)));
 	}
 	__asm__ volatile ("dsb sy");
 }
@@ -813,8 +851,13 @@ pins_to_gpio(void)
 static void
 pins_init(void)
 {
+	uint32_t at, value;
+
 	pin_mode(PIN_IRQ, PIN_FUNC_GPIO);
 	pin_dir(PIN_IRQ, false);
+	at = GPIO_PUPD(PIN_IRQ);
+	value = rd(gpio, at);
+	wr(gpio, at, value & ~(0x3u << GPIO_PUPD_SHIFT(PIN_IRQ)));
 	pin_mode(PIN_RST, PIN_FUNC_GPIO);
 	pin_dir(PIN_RST, true);
 	__asm__ volatile ("dsb sy");
@@ -1145,7 +1188,9 @@ s3910_setup(void)
 	pins_init();
 	pins_to_gpio();                 /* the pins idle before the controller takes them */
 	s3910_reset();
-	s3910_reset();          /* the vendor probe resets in power_control and again in get_chip_info */
+	s3910_log("s3910: first reset done; 1 s before the second (vendor separates them)\n");
+	delay(1000000);
+	s3910_reset();
 	s3910_log("s3910: after reset irq=%d rst=%d\n", pin_get(PIN_IRQ), pin_get(PIN_RST));
 	pins_to_spi();
 	spi_setup();
@@ -1443,11 +1488,33 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	/* the bootloader is done; the application firmware is read at Android's pace */
 	read_gap_us = 0;
 	s3910_log("s3910: application read gap %u us\n", read_gap_us);
+	{
+		const uint64_t listen_end = s3910_bus_now_ms(NULL) + 2000;
+
+		while (s3910_bus_now_ms(NULL) < listen_end) {
+			if (pin_get(PIN_IRQ)) { delay(1000); continue; }
+			(void)syna_recv(&tcm);
+		}
+		s3910_log("s3910: silent listen 2 s: messages=%u raw_frames=%u touch=%u\n",
+		    tcm.messages, tcm.r_frames, tcm.rpt_touch);
+	}
 	s3910_raw_window("pre", 5000);
 	if (!s3910_configure()) {
 		s3910_log("s3910: the vendor configuration failed; the raw image was still sampled\n");
 	}
 	s3910_raw_window("post", 5000);
+	{
+		const uint8_t report = SYNA_REPORT_TOUCH;
+		const int wake = syna_command(&tcm, SYNA_CMD_EXIT_DEEP_SLEEP, NULL, 0);
+
+		s3910_log("s3910: exit deep sleep: %d\n", wake);
+		if (!wake) {
+			tcm.bus.sleep_ms(tcm.bus.ctx, 100);
+			s3910_log("s3910: touch report 0x11: %d\n",
+			    syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &report, 1));
+		}
+		s3910_raw_window("wake", 5000);
+	}
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
