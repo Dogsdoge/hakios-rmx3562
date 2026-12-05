@@ -137,6 +137,7 @@ struct syna_tcm {
     char part[17];
     // Application info
     unsigned max_x, max_y, max_objects;
+    unsigned img_rows, img_cols;
     unsigned app_status;
     // Dynamic config readback
     unsigned dc_gesture, dc_freq, dc_doze;
@@ -160,7 +161,8 @@ struct syna_tcm {
     // enabled after the normal setup, and a hash that changes from frame to frame means the panel's
     // capacitance is moving under the finger -- the controller and the sensor are alive, and what is
     // missing is only the report path. A constant hash means nothing is being sensed.
-    uint32_t d_frames, d_changes, d_len, d_hash, d_min, d_max, r_frames;
+    uint32_t d_frames, d_changes, d_len, d_hash, d_nz, r_frames;
+    int32_t d_min, d_max;
 };
 
 // One message into t->code / t->payload. 0, or a negative error (SYNA_ERR_PROTO: not a message, e.g. the controller is not talking).
@@ -288,16 +290,21 @@ int syna_recv(struct syna_tcm *t)
     t->payload_len = len;
     ++t->messages;
     if (t->code == SYNA_REPORT_DELTA || t->code == SYNA_REPORT_RAW) {
-        uint32_t hash = 2166136261u;
-        unsigned lo = 255, hi = 0;
+        uint32_t hash = 2166136261u, nonzero = 0;
+        int32_t lo = 32767, hi = -32768;
 
-        for (unsigned i = 0; i < len; i++) {
-            const uint8_t byte = t->payload[i];
+        // The image is signed 16-bit little-endian values (mutual, then the row/column self-cap).
+        for (unsigned i = 0; i + 1 < len; i += 2) {
+            const uint8_t b0 = t->payload[i], b1 = t->payload[i + 1];
+            const int32_t value = (int32_t)(int16_t)(b0 | (b1 << 8));
 
-            hash = (hash ^ byte) * 16777619u;
-            if (byte < lo) lo = byte;
-            if (byte > hi) hi = byte;
+            hash = (hash ^ b0) * 16777619u;
+            hash = (hash ^ b1) * 16777619u;
+            if (value) ++nonzero;
+            if (value < lo) lo = value;
+            if (value > hi) hi = value;
         }
+        if (len & 1) hash = (hash ^ t->payload[len - 1]) * 16777619u;
         if (t->code == SYNA_REPORT_DELTA) {
             ++t->d_frames;
             if (t->d_frames == 1) {
@@ -310,6 +317,7 @@ int syna_recv(struct syna_tcm *t)
             t->d_len = len;
             t->d_min = lo;
             t->d_max = hi;
+            t->d_nz = nonzero;
         } else {
             ++t->r_frames;
         }
@@ -412,6 +420,8 @@ int syna_setup(struct syna_tcm *t)
     t->max_x = le16(t->payload + 32);
     t->max_y = le16(t->payload + 34);
     t->max_objects = le16(t->payload + 36);
+    t->img_rows = le16(t->payload + 40);      // num_of_image_rows: the delta image's geometry
+    t->img_cols = le16(t->payload + 42);
     t->app_status = le16(t->payload + 2);
     if (!t->max_objects) t->max_objects = 10;
     if (t->max_objects > SYNA_MAX_OBJECTS) t->max_objects = SYNA_MAX_OBJECTS;
@@ -460,20 +470,6 @@ int syna_setup(struct syna_tcm *t)
     (void)syna_get_dynamic(t, SYNA_DC_CHARGER_CONNECTED, &t->dc_charger);
     (void)syna_get_dynamic(t, SYNA_DC_LOW_TEMP_ENABLE, &t->dc_lowtemp);
 
-    // THIS37: ask for the scan engine's own picture. Android never does this in normal use; it is
-    // how we tell a controller that is not scanning from one whose scan is not being reported.
-    {
-        const uint8_t delta = SYNA_REPORT_DELTA;
-        const int dr = syna_command(t, SYNA_CMD_ENABLE_REPORT, &delta, 1);
-
-        s3910_log("s3910: delta report 0x12: %s (%d)\n", dr ? "refused" : "enabled", dr);
-        if (dr) {
-            const uint8_t raw = SYNA_REPORT_RAW;
-            const int rr = syna_command(t, SYNA_CMD_ENABLE_REPORT, &raw, 1);
-
-            s3910_log("s3910: raw report 0x13: %s (%d)\n", rr ? "refused" : "enabled", rr);
-        }
-    }
     return r;
 }
 
@@ -1162,9 +1158,9 @@ s3910_setup(void)
 		return false;
 	}
 	s3910_log("s3910: %s, version %u, mode %u, app status %u, %u x %u, %u objects, "
-	    "config %u bytes%s\n",
+	    "image %u x %u, config %u bytes%s\n",
 	    tcm.part, tcm.version, tcm.mode, tcm.app_status, tcm.max_x, tcm.max_y,
-	    tcm.max_objects, tcm.config_len,
+	    tcm.max_objects, tcm.img_rows, tcm.img_cols, tcm.config_len,
 	    tcm.config_replaced ? " (the default one installed)" : "");
 	s3910_log("s3910: config head %02x %02x %02x %02x %02x %02x %02x %02x\n",
 	    tcm.config[0], tcm.config[1], tcm.config[2], tcm.config[3], tcm.config[4],
@@ -1329,12 +1325,12 @@ s3910_state(const char *tag, uint32_t seconds)
 {
 	s3910_log("s3910: t=%us %s irq=%s falls=%u rises=%u lows=%u messages=%u bad=%u "
 	    "reports=%u codes touch=%u hbp=%u log=%u other=%u delta=%u dchg=%u dlen=%u dh=%08x "
-	    "dmin=%u dmax=%u raw=%u\n",
+	    "dmin=%d dmax=%d dnz=%u raw=%u\n",
 	    seconds, tag, pin_get(PIN_IRQ) ? "idle" : "asserted",
 	    irq_falls, irq_rises, irq_lows, tcm.messages, tcm.bad_marker, reports,
 	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other,
 	    tcm.d_frames, tcm.d_changes, tcm.d_len, tcm.d_hash, tcm.d_min, tcm.d_max,
-	    tcm.r_frames);
+	    tcm.d_nz, tcm.r_frames);
 }
 
 /* ---- the thread that watches the line ---- */
@@ -1349,7 +1345,8 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint64_t started, next;
+	uint64_t started, next, delta_off = 0;
+	int delta_on = 0;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
@@ -1393,6 +1390,29 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
+
+	/*
+	 * THIS38: the vendor's delta read leaves doze first -- syna_delta_read() does
+	 * DC_NO_DOZE=1, sleeps 20 ms, then CMD_ENABLE_REPORT(REPORT_DELTA). THIS37 asked for the image
+	 * while the chip was dozing and every frame came back as 1256 zero bytes. Sample it the vendor
+	 * way; no-doze then stays 1 for the rest of the session, which is the other half of the test:
+	 * with the application firmware really running (0x14), a chip that may not doze should report
+	 * touches if the sensor sees them.
+	 */
+	syna_dc(&tcm, SYNA_DC_NO_DOZE, 1);
+	delay(20000);
+	{
+		unsigned no_doze = 0;
+		const uint8_t delta = SYNA_REPORT_DELTA;
+		int dr;
+
+		(void)syna_get_dynamic(&tcm, SYNA_DC_NO_DOZE, &no_doze);
+		dr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &delta, 1);
+		delta_on = dr == 0;
+		delta_off = s3910_bus_now_ms(NULL) + 20000;
+		s3910_log("s3910: no-doze=%u, delta report 0x12: %s (%d), image %u x %u\n",
+		    no_doze, dr ? "refused" : "enabled", dr, tcm.img_rows, tcm.img_cols);
+	}
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
@@ -1413,6 +1433,13 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
 				}
+				if (delta_on && now_ms >= delta_off) {
+					const uint8_t delta = SYNA_REPORT_DELTA;
+					const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &delta, 1);
+
+					delta_on = 0;
+					s3910_log("s3910: delta report 0x12: disabled (%d), no-doze stays 1\n", rr);
+				}
 
 			}
 			delay(poll_us);
@@ -1430,6 +1457,13 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			if (now_ms >= next) {
 				s3910_state("reading", (uint32_t)((now_ms - started) / 1000));
 				next = now_ms + 10000;
+			}
+			if (delta_on && now_ms >= delta_off) {
+				const uint8_t delta = SYNA_REPORT_DELTA;
+				const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &delta, 1);
+
+				delta_on = 0;
+				s3910_log("s3910: delta report 0x12: disabled (%d), no-doze stays 1\n", rr);
 			}
 			irq_lows++;
 			error = syna_recv(&tcm);
