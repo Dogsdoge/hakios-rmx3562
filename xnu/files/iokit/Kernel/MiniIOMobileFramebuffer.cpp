@@ -670,7 +670,12 @@ extern "C" volatile uint32_t hakios_display_frames = 0;      /* frames displayKi
 extern "C" volatile uint32_t hakios_panel_replay_state = 0;  /* 0 not yet, 1 done, 2 failed, 3 running */
 extern "C" volatile uint32_t hakios_panel_replay_request = 0; /* hakios.s3910.c asks for a replay */
 extern "C" volatile uint32_t hakios_panel_replay_ack = 0;     /* ... and the request this thread served */
+extern "C" volatile uint32_t hakios_panel_replay_action = 0;  /* 1 replay, 2 LCD reset + replay, 3 IRIS reset + replay */
 extern "C" volatile uint32_t hakios_s3910_rails_on;           /* hakios.s3910.c: the touch supplies are up */
+extern "C" void hakios_s3910_panel_reset(void);               /* the panel's own reset, GPIO 41 */
+extern "C" void hakios_s3910_iris_reset(void);                /* the IRIS pw-reset, GPIO 193 */
+
+static volatile uint32_t gDisplayLive;                        /* a userland frame has reached show() */
 
 static bool
 dsiCommand(volatile uint32_t * dsi, const unsigned char * seq, unsigned len)
@@ -806,9 +811,18 @@ displayKick(void)
 	{
 		const uint32_t request = hakios_panel_replay_request;
 
-		if (gPanelReplay && request != hakios_panel_replay_ack) {
+		if (gPanelReplay && gDisplayLive && request != hakios_panel_replay_ack) {
 			/* the touch driver asked for the panel's re-initialisation; this is the only
-			 * thread that writes the DSI, so it is done here and the picture follows below */
+			 * thread that writes the DSI, so it is done here and the picture follows below.
+			 * A panel reset is done in the same call, so the panel is dark only for the
+			 * init itself, not until the next frame. */
+			const uint32_t action = hakios_panel_replay_action;
+
+			if (action == 2) {
+				hakios_s3910_panel_reset();
+			} else if (action == 3) {
+				hakios_s3910_iris_reset();
+			}
 			hakios_panel_replay_state = 3;
 			hakios_panel_replay_state = panelReplayILI7838A(dsi) ? 1 : 2;
 			hakios_panel_replay_ack = request;
@@ -2258,6 +2272,7 @@ void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
+	gDisplayLive = 1;
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;

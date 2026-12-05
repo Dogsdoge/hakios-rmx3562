@@ -54,6 +54,7 @@ extern volatile uint32_t hakios_display_frames;
 extern volatile uint32_t hakios_panel_replay_state;     /* 0 not yet, 1 done, 2 failed, 3 running */
 extern volatile uint32_t hakios_panel_replay_request;   /* to the framebuffer driver: replay the panel init */
 extern volatile uint32_t hakios_panel_replay_ack;       /* the request it has served */
+extern volatile uint32_t hakios_panel_replay_action;    /* 1 replay, 2 LCD reset + replay, 3 IRIS reset + replay */
 volatile uint32_t hakios_s3910_rails_on;                /* read by MiniIOMobileFramebuffer.cpp */
 
 // SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -1228,10 +1229,13 @@ s3910_setup_failed(int error)
 	}
 }
 
-static void
-s3910_panel_reset(void)
+void
+hakios_s3910_panel_reset(void)
 {
 	/* jdi_prepare(): reset high 5 ms, low 5 ms, high 15 ms; the panel's reset is active high. */
+	if (gpio == 0) {
+		return;
+	}
 	pin_mode(PIN_PANEL_RST, PIN_FUNC_GPIO);
 	pin_set(PIN_PANEL_RST, true);
 	pin_dir(PIN_PANEL_RST, true);
@@ -1243,10 +1247,13 @@ s3910_panel_reset(void)
 	__asm__ volatile ("dsb sy");
 }
 
-static void
-s3910_iris_reset(void)
+void
+hakios_s3910_iris_reset(void)
 {
 	/* jdi_prepare(): IRIS pw-reset low 1 ms, then high 2 ms. */
+	if (gpio == 0) {
+		return;
+	}
 	pin_mode(PIN_IRIS_RST, PIN_FUNC_GPIO);
 	pin_set(PIN_IRIS_RST, false);
 	pin_dir(PIN_IRIS_RST, true);
@@ -1261,12 +1268,13 @@ s3910_iris_reset(void)
  * it. The touch thread must not touch the DSI while the presenter is pushing a frame.
  */
 static int
-s3910_replay_request(void)
+s3910_replay_request(uint32_t action)
 {
 	const uint32_t request = hakios_panel_replay_request + 1;
 	const uint64_t deadline = s3910_bus_now_ms(NULL) + 60000;
 
 	hakios_panel_replay_state = 0;
+	hakios_panel_replay_action = action;
 	hakios_panel_replay_request = request;
 	while (hakios_panel_replay_ack != request && s3910_bus_now_ms(NULL) < deadline) {
 		delay(10000);
@@ -1619,7 +1627,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	hakios_s3910_rails_on = 1;
 	if (panel_replay) {
 		s3910_log("s3910: stage A: panel init replay on live rails\n");
-		(void)s3910_replay_request();
+		(void)s3910_replay_request(1);
 	} else if (setup_delay_ms) {
 		s3910_log("s3910: waiting %u ms for the display before bringing the chip up\n",
 		    setup_delay_ms);
@@ -1638,8 +1646,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	stage_alive = s3910_raw_window("stageA", 2500);
 	if (!stage_alive && panel_replay) {
 		s3910_log("s3910: stage B: LCD reset (GPIO %u) + replay + reset\n", PIN_PANEL_RST);
-		s3910_panel_reset();
-		(void)s3910_replay_request();
+		(void)s3910_replay_request(2);
 		if (!s3910_setup()) {
 			s3910_log("s3910: the chip did not come back after the LCD reset\n");
 			for (;;) {
@@ -1650,8 +1657,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (!stage_alive && panel_replay) {
 		s3910_log("s3910: stage C: IRIS reset (GPIO %u) + replay + reset\n", PIN_IRIS_RST);
-		s3910_iris_reset();
-		(void)s3910_replay_request();
+		(void)s3910_replay_request(3);
 		if (!s3910_setup()) {
 			s3910_log("s3910: the chip did not come back after the IRIS reset\n");
 			for (;;) {
