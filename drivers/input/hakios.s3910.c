@@ -163,6 +163,7 @@ struct syna_tcm {
     // missing is only the report path. A constant hash means nothing is being sensed.
     uint32_t d_frames, d_changes, d_len, d_hash, d_nz, r_frames;
     int32_t d_min, d_max;
+    uint32_t r_len, r_hash, r_changes, r_min, r_max, r_nz;
 };
 
 // One message into t->code / t->payload. 0, or a negative error (SYNA_ERR_PROTO: not a message, e.g. the controller is not talking).
@@ -291,21 +292,25 @@ int syna_recv(struct syna_tcm *t)
     ++t->messages;
     if (t->code == SYNA_REPORT_DELTA || t->code == SYNA_REPORT_RAW) {
         uint32_t hash = 2166136261u, nonzero = 0;
-        int32_t lo = 32767, hi = -32768;
 
-        // The image is signed 16-bit little-endian values (mutual, then the row/column self-cap).
         for (unsigned i = 0; i + 1 < len; i += 2) {
             const uint8_t b0 = t->payload[i], b1 = t->payload[i + 1];
-            const int32_t value = (int32_t)(int16_t)(b0 | (b1 << 8));
 
             hash = (hash ^ b0) * 16777619u;
             hash = (hash ^ b1) * 16777619u;
-            if (value) ++nonzero;
-            if (value < lo) lo = value;
-            if (value > hi) hi = value;
+            if (b0 | b1) ++nonzero;
         }
         if (len & 1) hash = (hash ^ t->payload[len - 1]) * 16777619u;
         if (t->code == SYNA_REPORT_DELTA) {
+            // Delta: signed 16-bit differences from the baseline.
+            int32_t lo = 32767, hi = -32768;
+
+            for (unsigned i = 0; i + 1 < len; i += 2) {
+                const int32_t value = (int32_t)(int16_t)(t->payload[i] | (t->payload[i + 1] << 8));
+
+                if (value < lo) lo = value;
+                if (value > hi) hi = value;
+            }
             ++t->d_frames;
             if (t->d_frames == 1) {
                 s3910_log("s3910: delta head %02x %02x %02x %02x %02x %02x %02x %02x len=%u\n",
@@ -319,7 +324,27 @@ int syna_recv(struct syna_tcm *t)
             t->d_max = hi;
             t->d_nz = nonzero;
         } else {
+            // Raw: the baseline the AFE measures, unsigned 16-bit (Android prints ~16,500 here).
+            uint32_t lo = 65535, hi = 0;
+
+            for (unsigned i = 0; i + 1 < len; i += 2) {
+                const uint32_t value = (uint32_t)t->payload[i] | ((uint32_t)t->payload[i + 1] << 8);
+
+                if (value < lo) lo = value;
+                if (value > hi) hi = value;
+            }
             ++t->r_frames;
+            if (t->r_frames == 1) {
+                s3910_log("s3910: raw head %02x %02x %02x %02x %02x %02x %02x %02x len=%u\n",
+                    t->payload[0], t->payload[1], t->payload[2], t->payload[3],
+                    t->payload[4], t->payload[5], t->payload[6], t->payload[7], len);
+            }
+            if (t->r_frames > 1 && hash != t->r_hash) ++t->r_changes;
+            t->r_hash = hash;
+            t->r_len = len;
+            t->r_min = lo;
+            t->r_max = hi;
+            t->r_nz = nonzero;
         }
     }
     if (t->code == SYNA_REPORT_LOG) s3910_health(t);
@@ -1325,15 +1350,44 @@ s3910_state(const char *tag, uint32_t seconds)
 {
 	s3910_log("s3910: t=%us %s irq=%s falls=%u rises=%u lows=%u messages=%u bad=%u "
 	    "reports=%u codes touch=%u hbp=%u log=%u other=%u delta=%u dchg=%u dlen=%u dh=%08x "
-	    "dmin=%d dmax=%d dnz=%u raw=%u\n",
+	    "dmin=%d dmax=%d dnz=%u raw=%u rchg=%u rlen=%u rh=%08x rmin=%u rmax=%u rnz=%u\n",
 	    seconds, tag, pin_get(PIN_IRQ) ? "idle" : "asserted",
 	    irq_falls, irq_rises, irq_lows, tcm.messages, tcm.bad_marker, reports,
 	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other,
 	    tcm.d_frames, tcm.d_changes, tcm.d_len, tcm.d_hash, tcm.d_min, tcm.d_max,
-	    tcm.d_nz, tcm.r_frames);
+	    tcm.d_nz, tcm.r_frames, tcm.r_changes, tcm.r_len, tcm.r_hash,
+	    tcm.r_min, tcm.r_max, tcm.r_nz);
 }
 
 /* ---- the thread that watches the line ---- */
+
+/*
+ * THIS39: one probe window at a time. Phase 0 is the raw image -- what the AFE measures, the
+ * baseline Android prints as ~16,500 counts. Phase 1 is the delta image, the same picture minus
+ * that baseline. Each is on for ten seconds, then the next; after that both reports are put away
+ * and the touch path is left alone, with no-doze still 1 for the rest of the session.
+ */
+static void
+s3910_probe_step(uint32_t *phase, uint64_t *off)
+{
+	const uint8_t raw = SYNA_REPORT_RAW;
+	const uint8_t delta = SYNA_REPORT_DELTA;
+
+	if (*phase == 0) {
+		const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &raw, 1);
+		const int dr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &delta, 1);
+
+		s3910_log("s3910: raw report 0x13: disabled (%d); delta report 0x12: %s (%d)\n",
+		    rr, dr ? "refused" : "enabled", dr);
+		*phase = dr == 0 ? 1 : 2;
+	} else if (*phase == 1) {
+		const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &delta, 1);
+
+		s3910_log("s3910: delta report 0x12: disabled (%d), no-doze stays 1\n", rr);
+		*phase = 2;
+	}
+	*off = s3910_bus_now_ms(NULL) + 10000;
+}
 
 /*
  * Not from interrupt context: hakios_touch_post() takes a lock and wakes the reader, and the header
@@ -1345,8 +1399,8 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint64_t started, next, delta_off = 0;
-	int delta_on = 0;
+	uint64_t started, next, probe_off = 0;
+	uint32_t probe_phase = 2;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
@@ -1392,26 +1446,27 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
 
 	/*
-	 * THIS38: the vendor's delta read leaves doze first -- syna_delta_read() does
-	 * DC_NO_DOZE=1, sleeps 20 ms, then CMD_ENABLE_REPORT(REPORT_DELTA). THIS37 asked for the image
-	 * while the chip was dozing and every frame came back as 1256 zero bytes. Sample it the vendor
-	 * way; no-doze then stays 1 for the rest of the session, which is the other half of the test:
-	 * with the application firmware really running (0x14), a chip that may not doze should report
-	 * touches if the sensor sees them.
+	 * THIS39: THIS38 left doze and still got a 1256-byte delta image of zeros while Android's
+	 * same chip reads delta values of -5..+5 and raw/baseline values of about 16,500. Read both
+	 * images here: raw says whether the AFE is converting at all, delta says whether the baseline
+	 * subtraction works. The vendor leaves doze first (DC_NO_DOZE=1, 20 ms) and so do we; no-doze
+	 * then stays 1 for the rest of the session, which is the other half of the test: with the
+	 * application firmware really running (0x14), a chip that may not doze should report touches
+	 * if the sensor sees them.
 	 */
 	syna_dc(&tcm, SYNA_DC_NO_DOZE, 1);
 	delay(20000);
 	{
 		unsigned no_doze = 0;
-		const uint8_t delta = SYNA_REPORT_DELTA;
-		int dr;
+		const uint8_t raw = SYNA_REPORT_RAW;
+		int rr;
 
 		(void)syna_get_dynamic(&tcm, SYNA_DC_NO_DOZE, &no_doze);
-		dr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &delta, 1);
-		delta_on = dr == 0;
-		delta_off = s3910_bus_now_ms(NULL) + 20000;
-		s3910_log("s3910: no-doze=%u, delta report 0x12: %s (%d), image %u x %u\n",
-		    no_doze, dr ? "refused" : "enabled", dr, tcm.img_rows, tcm.img_cols);
+		rr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &raw, 1);
+		s3910_log("s3910: no-doze=%u, raw report 0x13: %s (%d), image %u x %u\n",
+		    no_doze, rr ? "refused" : "enabled", rr, tcm.img_rows, tcm.img_cols);
+		probe_phase = 0;              // phase 0 tries the delta image even if raw was refused
+		probe_off = s3910_bus_now_ms(NULL) + 10000;
 	}
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
@@ -1433,12 +1488,8 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
 				}
-				if (delta_on && now_ms >= delta_off) {
-					const uint8_t delta = SYNA_REPORT_DELTA;
-					const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &delta, 1);
-
-					delta_on = 0;
-					s3910_log("s3910: delta report 0x12: disabled (%d), no-doze stays 1\n", rr);
+				if (probe_phase < 2 && now_ms >= probe_off) {
+					s3910_probe_step(&probe_phase, &probe_off);
 				}
 
 			}
@@ -1458,12 +1509,8 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 				s3910_state("reading", (uint32_t)((now_ms - started) / 1000));
 				next = now_ms + 10000;
 			}
-			if (delta_on && now_ms >= delta_off) {
-				const uint8_t delta = SYNA_REPORT_DELTA;
-				const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &delta, 1);
-
-				delta_on = 0;
-				s3910_log("s3910: delta report 0x12: disabled (%d), no-doze stays 1\n", rr);
+			if (probe_phase < 2 && now_ms >= probe_off) {
+				s3910_probe_step(&probe_phase, &probe_off);
 			}
 			irq_lows++;
 			error = syna_recv(&tcm);
