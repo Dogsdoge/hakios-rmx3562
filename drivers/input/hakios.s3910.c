@@ -50,11 +50,6 @@
  * then resets the chip. The reset below waits for that replay; the flag tells the
  * framebuffer driver the supplies are up before it sends anything.
  */
-extern volatile uint32_t hakios_display_frames;
-extern volatile uint32_t hakios_panel_replay_state;     /* 0 not yet, 1 done, 2 failed, 3 running */
-extern volatile uint32_t hakios_panel_replay_request;   /* to the framebuffer driver: replay the panel init */
-extern volatile uint32_t hakios_panel_replay_ack;       /* the request it has served */
-extern volatile uint32_t hakios_panel_replay_action;    /* 1 replay, 2 LCD reset + replay, 3 IRIS reset + replay */
 volatile uint32_t hakios_s3910_rails_on;                /* read by MiniIOMobileFramebuffer.cpp */
 
 // SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -889,6 +884,31 @@ pins_to_spi(void)
 }
 
 static void
+pins_to_spi_controller(void)
+{
+	for (unsigned i = 0; i < sizeof spi_pins / sizeof spi_pins[0]; i++) {
+		const unsigned pin = spi_pins[i];
+		uint32_t at, value;
+
+		if (pin == PIN_CS) {
+			continue;
+		}
+		pin_mode(pin, PIN_FUNC_SPI);
+		at = GPIO_DRV(pin);
+		value = rd(gpio, at);
+		wr(gpio, at, (value & ~(0xfu << GPIO_DRV_SHIFT(pin))) |
+		    (6u << GPIO_DRV_SHIFT(pin)));
+		at = GPIO_PUPD(pin);
+		value = rd(gpio, at);
+		wr(gpio, at, value & ~(0x3u << GPIO_PUPD_SHIFT(pin)));
+	}
+	pin_mode(PIN_CS, PIN_FUNC_GPIO);
+	pin_set(PIN_CS, true);
+	pin_dir(PIN_CS, true);
+	__asm__ volatile ("dsb sy");
+}
+
+static void
 pins_to_gpio(void)
 {
 	for (unsigned i = 0; i < sizeof spi_pins / sizeof spi_pins[0]; i++) {
@@ -1014,16 +1034,80 @@ s3910_reset(void)
  * what spi_by_hand() does.
  */
 static void
+spi_clock_select(void)
+{
+	vm_offset_t top = ml_io_map(0x10000000, 0x1000);
+
+	if (top == 0) {
+		s3910_log("s3910: topckgen did not map; the SPI clock stays as the loader left it\n");
+		return;
+	}
+	/* clk-mt6895.c: spi_sel is CLK_CFG_7 bits 16..18 over spi_parents, parent 0 = tck_26m_mx9_ck;
+	 * the mux is written through CLR/SET and committed in CLK_CFG_UPDATE bit 30, as clk-mux.c does. */
+	wr(top, 0x88, 0x7u << 16);
+	wr(top, 0x84, 0x0u << 16);
+	wr(top, 0x04, 1u << 30);
+	__asm__ volatile ("dsb sy");
+	s3910_log("s3910: spi_sel -> 26 MHz (CLK_CFG_7=%#x)\n", rd(top, 0x80));
+}
+
+static void
 spi_setup(void)
 {
 	wr(spi, SPI_CMD, SPI_CMD_RST);
 	wr(spi, SPI_CMD, 0);
+	/* 26 MHz source / (2 * SPI_TICKS) = 4.33 MHz, under the chip's 5 MHz ceiling */
 	wr(spi, SPI_CFG2, ((SPI_TICKS - 1) << 0) | ((SPI_TICKS - 1) << 16));
 	wr(spi, SPI_CFG0, ((SPI_TICKS - 1) << 0) | ((SPI_TICKS - 1) << 16));
-	wr(spi, SPI_PAD_SEL, 0);
+	/* the controller's own CS is routed to CS1 (unused); CS0 is driven by hand around a transfer */
+	wr(spi, SPI_PAD_SEL, 1);
 }
 
 static unsigned stalls;
+
+/* One FIFO burst, up to 32 bytes. The caller owns CS and has already run spi_setup(). */
+static bool
+spi_fifo_chunk(const uint8_t *tx, uint8_t *rx, uint32_t length)
+{
+	uint32_t words = (length + 3) / 4;
+
+	if (length == 0 || length > SPI_FIFO_BYTES) {
+		return false;
+	}
+	/* clear the previous burst's DONE and FIFO state; CS0 is a GPIO and stays where it is */
+	wr(spi, SPI_CMD, SPI_CMD_RST);
+	wr(spi, SPI_CMD, 0);
+	wr(spi, SPI_CMD, SPI_MODE_BITS | SPI_CMD_TXMSBF | SPI_CMD_RXMSBF);
+	wr(spi, SPI_CFG1, ((length - 1) << 16) | ((SPI_TICKS - 1) << 0));
+	for (uint32_t word = 0; word < words; word++) {
+		uint32_t value = 0;
+
+		for (uint32_t byte = 0; byte < 4; byte++) {
+			uint32_t at = word * 4 + byte;
+
+			value |= (uint32_t)(tx && at < length ? tx[at] : 0xff) << (8 * byte);
+		}
+		wr(spi, SPI_TX_DATA, value);
+	}
+	wr(spi, SPI_CMD, rd(spi, SPI_CMD) | SPI_CMD_ACT);
+	for (uint32_t spin = 0; !(rd(spi, SPI_STATUS0) & SPI_STATUS0_DONE); spin++) {
+		if (spin > 200000) {
+			return false;
+		}
+	}
+	for (uint32_t word = 0; word < words; word++) {
+		uint32_t value = rd(spi, SPI_RX_DATA);
+
+		for (uint32_t byte = 0; byte < 4; byte++) {
+			uint32_t at = word * 4 + byte;
+
+			if (rx && at < length) {
+				rx[at] = (uint8_t)(value >> (8 * byte));
+			}
+		}
+	}
+	return true;
+}
 
 /* One transfer through the FIFO: `length` bytes out of tx (0xff where tx is NULL) and as many in. */
 static bool
@@ -1147,7 +1231,31 @@ static uint32_t read_gap_us = 20;
  * seven times the chip's 5 MHz ceiling. The hand-driven path has no mux, no FIFO and no clock
  * gate to be wrong about, which is what the bring-up needs.
  */
-#define S3910_WRITES_BY_HAND 1
+static int use_controller = 1;
+
+/*
+ * One chip-select cycle through the controller: CS0 is a manual GPIO held low across every FIFO
+ * burst, so a message longer than the 32-byte FIFO stays one message to the chip. The controller's
+ * own CS is routed to CS1 (spi_setup) and is not connected to the chip.
+ */
+static bool
+s3910_controller_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
+{
+	pins_to_spi_controller();
+	pin_set(PIN_CS, false);
+	pin_settle();
+	for (size_t at = 0; at < len; at += SPI_FIFO_BYTES) {
+		uint32_t n = (uint32_t)((len - at) > SPI_FIFO_BYTES ? SPI_FIFO_BYTES : (len - at));
+
+		if (!spi_fifo_chunk(tx ? tx + at : NULL, rx ? rx + at : NULL, n)) {
+			pin_set(PIN_CS, true);
+			return false;
+		}
+	}
+	pin_settle();
+	pin_set(PIN_CS, true);
+	return true;
+}
 
 static int
 s3910_bus_write(__unused void *ctx, const uint8_t *tx, size_t len)
@@ -1155,22 +1263,16 @@ s3910_bus_write(__unused void *ctx, const uint8_t *tx, size_t len)
 	if (len == 0) {
 		return -1;
 	}
-#if S3910_WRITES_BY_HAND
-	spi_by_hand(tx, NULL, (uint32_t)len, 0);
-	return 0;
-#else
-	if (len > SPI_FIFO_BYTES) {
-		/* Longer than the FIFO: one chip-select cycle by hand keeps the frame whole. */
-		spi_by_hand(tx, NULL, (uint32_t)len, 0);
+	if (use_controller && s3910_controller_xfer(tx, NULL, len)) {
 		return 0;
 	}
-	if (spi_fifo(tx, NULL, (uint32_t)len)) {
-		return 0;
+	if (use_controller) {
+		use_controller = 0;
+		stalls++;
+		s3910_log("s3910: SPI controller write failed; falling back to the pins\n");
 	}
-	stalls++;
 	spi_by_hand(tx, NULL, (uint32_t)len, 0);
 	return 0;
-#endif
 }
 
 static int
@@ -1179,6 +1281,14 @@ s3910_bus_read(__unused void *ctx, uint8_t *rx, size_t len)
 	/* The protocol never asks for more than its read chunk, which is 64. */
 	if (len == 0 || len > SYNA_RD_CHUNK) {
 		return -1;
+	}
+	if (use_controller && s3910_controller_xfer(NULL, rx, len)) {
+		return 0;
+	}
+	if (use_controller) {
+		use_controller = 0;
+		stalls++;
+		s3910_log("s3910: SPI controller read failed; falling back to the pins\n");
 	}
 	spi_by_hand(NULL, rx, (uint32_t)len, READ_GAP_US);      /* clocks out 0xff */
 	return 0;
@@ -1264,25 +1374,6 @@ hakios_s3910_iris_reset(void)
 }
 
 /*
- * Ask the framebuffer driver to replay the panel init on its own (DSI-owning) thread and wait for
- * it. The touch thread must not touch the DSI while the presenter is pushing a frame.
- */
-static int
-s3910_replay_request(uint32_t action)
-{
-	const uint32_t request = hakios_panel_replay_request + 1;
-	const uint64_t deadline = s3910_bus_now_ms(NULL) + 60000;
-
-	hakios_panel_replay_state = 0;
-	hakios_panel_replay_action = action;
-	hakios_panel_replay_request = request;
-	while (hakios_panel_replay_ack != request && s3910_bus_now_ms(NULL) < deadline) {
-		delay(10000);
-	}
-	return hakios_panel_replay_ack == request && hakios_panel_replay_state == 1;
-}
-
-/*
  * The order the protocol asks for, and SynaTcm.c performs: IDENTIFY (0x02), then the chip must
  * already be in application mode (0x01) -- it boots from its own flash, so there is no firmware to
  * download and no way to put it there from this kernel -- then GET_APP_INFO (0x20) for the size and
@@ -1310,7 +1401,8 @@ s3910_setup(void)
 	delay(1000000);
 	s3910_reset();
 	s3910_log("s3910: after reset irq=%d rst=%d\n", pin_get(PIN_IRQ), pin_get(PIN_RST));
-	pins_to_spi();
+	pins_to_spi_controller();
+	spi_clock_select();
 	spi_setup();
 	s3910_log("s3910: spi cfg0=%#x cfg1=%#x cfg2=%#x cmd=%#x status=%#x pad=%#x\n",
 	    rd(spi, SPI_CFG0), rd(spi, SPI_CFG1), rd(spi, SPI_CFG2), rd(spi, SPI_CMD),
@@ -1594,14 +1686,11 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint32_t panel_replay = 1;
-	int stage_alive;
 	uint64_t started, next;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_setup_delay_ms", &setup_delay_ms, sizeof(setup_delay_ms));
-	PE_parse_boot_argn("panel_replay", &panel_replay, sizeof(panel_replay));
 	PE_parse_boot_argn("fbfit", &fit, sizeof(fit));
 	if (poll_us < 10 || poll_us > 100000) {
 		poll_us = 50;
@@ -1619,54 +1708,30 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	/*
-	 * THIS51: the vendor's reset path first (identify; 0x14 only from bootloader mode), then, if
-	 * the AFE is still frozen, the panel branches: replay on live rails, LCD reset + replay,
-	 * IRIS reset + replay. Each stage resets the chip the same way and samples the raw image.
+	 * THIS53: one transport now, the SPI2 controller. If its first identify does not parse (the
+	 * clock mux or FIFO wrong), fall back to the pins once and say so; no panel replay, no stages.
 	 */
 	s3910_rails_on();
 	hakios_s3910_rails_on = 1;
-	if (panel_replay) {
-		s3910_log("s3910: stage A: panel init replay on live rails\n");
-		(void)s3910_replay_request(1);
-	} else if (setup_delay_ms) {
+	if (setup_delay_ms) {
 		s3910_log("s3910: waiting %u ms for the display before bringing the chip up\n",
 		    setup_delay_ms);
 		delay(setup_delay_ms * 1000);
 	}
 	if (!s3910_setup()) {
+		if (use_controller) {
+			s3910_log("s3910: the controller setup failed; retrying once with the pins\n");
+			use_controller = 0;
+			if (s3910_setup()) {
+				goto setup_ok;
+			}
+		}
 		s3910_log("s3910: the chip did not come up; the touch screen stays silent\n");
-		/*
-		 * Returning from a kernel thread would run off its stack. Park instead, and let a
-		 * reboot (with another S3910_SPI_MODE, most likely) be the retry.
-		 */
 		for (;;) {
 			delay(1000000);
 		}
 	}
-	stage_alive = s3910_raw_window("stageA", 2500);
-	if (!stage_alive && panel_replay) {
-		s3910_log("s3910: stage B: LCD reset (GPIO %u) + replay + reset\n", PIN_PANEL_RST);
-		(void)s3910_replay_request(2);
-		if (!s3910_setup()) {
-			s3910_log("s3910: the chip did not come back after the LCD reset\n");
-			for (;;) {
-				delay(1000000);
-			}
-		}
-		stage_alive = s3910_raw_window("stageB", 2500);
-	}
-	if (!stage_alive && panel_replay) {
-		s3910_log("s3910: stage C: IRIS reset (GPIO %u) + replay + reset\n", PIN_IRIS_RST);
-		(void)s3910_replay_request(3);
-		if (!s3910_setup()) {
-			s3910_log("s3910: the chip did not come back after the IRIS reset\n");
-			for (;;) {
-				delay(1000000);
-			}
-		}
-		stage_alive = s3910_raw_window("stageC", 2500);
-	}
-	s3910_log("s3910: staged probe done: %s\n", stage_alive ? "AFE alive" : "AFE still frozen");
+setup_ok:
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
 	/* the bootloader is done; the application firmware is read at Android's pace */
 	read_gap_us = 0;
