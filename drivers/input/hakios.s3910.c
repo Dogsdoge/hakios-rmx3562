@@ -1533,7 +1533,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint32_t replay_wait_ms = 30000;
+	uint32_t replay_wait_ms = 60000;
 	uint32_t panel_replay = 1;
 	uint64_t started, next;
 

@@ -664,7 +664,7 @@ hakios_serror_dump(void)
  * already lit and nothing in XNU would set it again.
  */
 static TUNABLE(uint32_t, gPanelReplay, "panel_replay", 1);
-static TUNABLE(uint32_t, gPanelReplayAfter, "panel_replay_after", 4);
+static TUNABLE(uint32_t, gPanelReplayAfter, "panel_replay_after", 2);
 static TUNABLE(uint32_t, gPanelReplayBrightness, "panel_replay_brightness", 0);
 
 extern "C" volatile uint32_t hakios_display_frames = 0;      /* frames displayKick() has put on the panel */
