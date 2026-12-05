@@ -52,6 +52,8 @@
  */
 extern volatile uint32_t hakios_display_frames;
 extern volatile uint32_t hakios_panel_replay_state;     /* 0 not yet, 1 done, 2 failed, 3 running */
+extern volatile uint32_t hakios_panel_replay_request;   /* to the framebuffer driver: replay the panel init */
+extern volatile uint32_t hakios_panel_replay_ack;       /* the request it has served */
 volatile uint32_t hakios_s3910_rails_on;                /* read by MiniIOMobileFramebuffer.cpp */
 
 // SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -189,8 +191,7 @@ int syna_command(struct syna_tcm *t, uint8_t opcode, const uint8_t *payload, uns
 // After reset: IDENTIFY (application mode required), GET_APP_INFO (size, objects). Returns once the
 // chip is in application mode; syna_config() is the vendor's report configuration.
 int syna_setup(struct syna_tcm *t);
-// The vendor normal-mode writes (dynamic configs, report config, ENABLE_REPORT(0x9f)).
-int syna_config(struct syna_tcm *t);
+
 // Unpack the touch report in t->payload into t->objects (status 0 = lifted). 0, or SYNA_ERR_CONFIG for an object index out of range.
 int syna_parse_touch(struct syna_tcm *t);
 #endif
@@ -410,26 +411,13 @@ static int read_config(struct syna_tcm *t)
 
 int syna_setup(struct syna_tcm *t)
 {
-    int r, boot;
+    int r;
 
-    // THIS35: the vendor probe's reset path (syna_tcm_reset): the first command after the two
-    // resets is GET_BOOT_INFO; because the cached mode is still 0 it then runs the application
-    // firmware (0x14) and reads the boot info once more, then the default report config. Our old
-    // setup sent IDENTIFY first, which is not what a cold boot does.
-    boot = syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
-    if (boot == 0 && t->payload_len >= 10)
-        s3910_log("s3910: boot info status=%#x last_reset=%#x\n", t->payload[1], t->payload[9]);
-    else
-        s3910_log("s3910: boot info rc=%d len=%u\n", boot, t->payload_len);
-    (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
-    t->bus.sleep_ms(t->bus.ctx, 100);
-    boot = syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
-    if (boot == 0 && t->payload_len >= 10)
-        s3910_log("s3910: boot info2 status=%#x last_reset=%#x\n", t->payload[1], t->payload[9]);
-    else
-        s3910_log("s3910: boot info2 rc=%d len=%u\n", boot, t->payload_len);
-    if ((r = read_config(t))) return r;
-
+    // The OPLUS vendor's syna_tcm_reset(): identify first. The S3910 boots from its own flash in
+    // application mode, so only a chip that answers in bootloader mode gets
+    // RUN_APPLICATION_FIRMWARE (0x14). THIS35 sent GET_BOOT_INFO then 0x14 unconditionally on a
+    // chip that was already in application mode; 0x14 restarts the application, and the restarted
+    // application does not start the AFE scan (the digital core still answers every command).
     r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
     if (r) return r;
     if (t->payload_len < 18) return SYNA_ERR_PROTO;
@@ -437,7 +425,22 @@ int syna_setup(struct syna_tcm *t)
     t->mode = t->payload[1];
     memcpy(t->part, t->payload + 2, 16);
     t->part[16] = 0;
-    if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;   // no firmware download here: the S3910 boots from its flash
+    s3910_log("s3910: identify mode=%u part=%s\n", t->mode, t->part);
+    if (t->mode != SYNA_MODE_APPLICATION) {
+        s3910_log("s3910: mode %u: running the application firmware\n", t->mode);
+        (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
+        t->bus.sleep_ms(t->bus.ctx, 100);
+        r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
+        if (r) return r;
+        if (t->payload_len < 18) return SYNA_ERR_PROTO;
+        t->version = t->payload[0];
+        t->mode = t->payload[1];
+        memcpy(t->part, t->payload + 2, 16);
+        t->part[16] = 0;
+        s3910_log("s3910: identify2 mode=%u part=%s\n", t->mode, t->part);
+        if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;
+    }
+    if ((r = read_config(t))) return r;
     if ((r = syna_command(t, SYNA_CMD_GET_APP_INFO, NULL, 0))) return r;
     // Application info: eight LE16 fields, a 16-byte customer config id, then max x, max y, max objects (offsets 32, 34, 36).
     if (t->payload_len < 46) return SYNA_ERR_PROTO;
@@ -815,6 +818,8 @@ wr(vm_offset_t base, uint32_t at, uint32_t value)
 #define PIN_CLK         112
 #define PIN_IRQ         135             /* low while a report waits */
 #define PIN_RST         212             /* reset, active low */
+#define PIN_PANEL_RST   41              /* panel reset, live DT panel2 (Tianma) reset-gpios */
+#define PIN_IRIS_RST    193             /* IRIS pw-reset, live DT panel2 irisreset-gpios */
 
 #define PIN_FUNC_SPI    1
 #define PIN_FUNC_GPIO   0
@@ -1223,6 +1228,52 @@ s3910_setup_failed(int error)
 	}
 }
 
+static void
+s3910_panel_reset(void)
+{
+	/* jdi_prepare(): reset high 5 ms, low 5 ms, high 15 ms; the panel's reset is active high. */
+	pin_mode(PIN_PANEL_RST, PIN_FUNC_GPIO);
+	pin_set(PIN_PANEL_RST, true);
+	pin_dir(PIN_PANEL_RST, true);
+	delay(5000);
+	pin_set(PIN_PANEL_RST, false);
+	delay(5000);
+	pin_set(PIN_PANEL_RST, true);
+	delay(15000);
+	__asm__ volatile ("dsb sy");
+}
+
+static void
+s3910_iris_reset(void)
+{
+	/* jdi_prepare(): IRIS pw-reset low 1 ms, then high 2 ms. */
+	pin_mode(PIN_IRIS_RST, PIN_FUNC_GPIO);
+	pin_set(PIN_IRIS_RST, false);
+	pin_dir(PIN_IRIS_RST, true);
+	delay(1000);
+	pin_set(PIN_IRIS_RST, true);
+	delay(2000);
+	__asm__ volatile ("dsb sy");
+}
+
+/*
+ * Ask the framebuffer driver to replay the panel init on its own (DSI-owning) thread and wait for
+ * it. The touch thread must not touch the DSI while the presenter is pushing a frame.
+ */
+static int
+s3910_replay_request(void)
+{
+	const uint32_t request = hakios_panel_replay_request + 1;
+	const uint64_t deadline = s3910_bus_now_ms(NULL) + 60000;
+
+	hakios_panel_replay_state = 0;
+	hakios_panel_replay_request = request;
+	while (hakios_panel_replay_ack != request && s3910_bus_now_ms(NULL) < deadline) {
+		delay(10000);
+	}
+	return hakios_panel_replay_ack == request && hakios_panel_replay_state == 1;
+}
+
 /*
  * The order the protocol asks for, and SynaTcm.c performs: IDENTIFY (0x02), then the chip must
  * already be in application mode (0x01) -- it boots from its own flash, so there is no firmware to
@@ -1235,6 +1286,7 @@ s3910_setup(void)
 {
 	int error;
 
+	memset(&tcm, 0, sizeof tcm);
 	tcm.bus.ctx = NULL;
 	tcm.bus.write = s3910_bus_write;
 	tcm.bus.read = s3910_bus_read;
@@ -1457,7 +1509,7 @@ s3910_state(const char *tag, uint32_t seconds)
  * twice: once right after the chip reached application mode and once after the vendor config.
  * The image's fingerprint says whether the scan is alive on each side of the configuration.
  */
-static void
+static int
 s3910_raw_window(const char *tag, uint32_t ms)
 {
 	const uint8_t raw = SYNA_REPORT_RAW;
@@ -1485,6 +1537,7 @@ s3910_raw_window(const char *tag, uint32_t ms)
 		(void)syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &raw, 1);
 	}
 	syna_dc(&tcm, SYNA_DC_NO_DOZE, 0);
+	return tcm.r_changes > 0 || tcm.r_max > 12288;
 }
 
 /*
@@ -1533,14 +1586,13 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint32_t replay_wait_ms = 60000;
 	uint32_t panel_replay = 1;
+	int stage_alive;
 	uint64_t started, next;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_setup_delay_ms", &setup_delay_ms, sizeof(setup_delay_ms));
-	PE_parse_boot_argn("touch_replay_wait_ms", &replay_wait_ms, sizeof(replay_wait_ms));
 	PE_parse_boot_argn("panel_replay", &panel_replay, sizeof(panel_replay));
 	PE_parse_boot_argn("fbfit", &fit, sizeof(fit));
 	if (poll_us < 10 || poll_us > 100000) {
@@ -1549,10 +1601,6 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	if (setup_delay_ms > 60000) {
 		setup_delay_ms = 60000;
 	}
-	if (replay_wait_ms > 120000) {
-		replay_wait_ms = 120000;
-	}
-
 	spi = ml_io_map(SPI2_PHYS, SPI2_SIZE);
 	gpio = ml_io_map(GPIO_PHYS, GPIO_SIZE);
 	s3910_log("s3910: spi=%p gpio=%p\n", (void *)spi, (void *)gpio);
@@ -1563,32 +1611,19 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	/*
-	 * THIS49: the supplies come up first, and the reset waits for the framebuffer
-	 * driver's panel replay (see the top of this file). Without that boot arg this
-	 * is the delay THIS30 introduced, for a display that is up before the chip.
+	 * THIS51: the vendor's reset path first (identify; 0x14 only from bootloader mode), then, if
+	 * the AFE is still frozen, the panel branches: replay on live rails, LCD reset + replay,
+	 * IRIS reset + replay. Each stage resets the chip the same way and samples the raw image.
 	 */
 	s3910_rails_on();
 	hakios_s3910_rails_on = 1;
 	if (panel_replay) {
-		const uint64_t deadline = s3910_bus_now_ms(NULL) + replay_wait_ms;
-		uint32_t waited = 0;
-
-		s3910_log("s3910: rails up; waiting up to %u ms for the display's panel replay before the reset\n",
-		    replay_wait_ms);
-		while ((hakios_panel_replay_state == 0 || hakios_panel_replay_state == 3) &&
-		    s3910_bus_now_ms(NULL) < deadline) {
-			delay(10000);
-			waited += 10;
-		}
-		s3910_log("s3910: panel replay %s after %u ms (state %u, %u display frames)\n",
-		    hakios_panel_replay_state == 1 ? "done" : hakios_panel_replay_state == 2 ? "failed" : "not seen",
-		    waited, hakios_panel_replay_state, hakios_display_frames);
-	} else {
-		if (setup_delay_ms) {
-			s3910_log("s3910: waiting %u ms for the display before bringing the chip up\n",
-			    setup_delay_ms);
-			delay(setup_delay_ms * 1000);
-		}
+		s3910_log("s3910: stage A: panel init replay on live rails\n");
+		(void)s3910_replay_request();
+	} else if (setup_delay_ms) {
+		s3910_log("s3910: waiting %u ms for the display before bringing the chip up\n",
+		    setup_delay_ms);
+		delay(setup_delay_ms * 1000);
 	}
 	if (!s3910_setup()) {
 		s3910_log("s3910: the chip did not come up; the touch screen stays silent\n");
@@ -1600,6 +1635,32 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			delay(1000000);
 		}
 	}
+	stage_alive = s3910_raw_window("stageA", 2500);
+	if (!stage_alive && panel_replay) {
+		s3910_log("s3910: stage B: LCD reset (GPIO %u) + replay + reset\n", PIN_PANEL_RST);
+		s3910_panel_reset();
+		(void)s3910_replay_request();
+		if (!s3910_setup()) {
+			s3910_log("s3910: the chip did not come back after the LCD reset\n");
+			for (;;) {
+				delay(1000000);
+			}
+		}
+		stage_alive = s3910_raw_window("stageB", 2500);
+	}
+	if (!stage_alive && panel_replay) {
+		s3910_log("s3910: stage C: IRIS reset (GPIO %u) + replay + reset\n", PIN_IRIS_RST);
+		s3910_iris_reset();
+		(void)s3910_replay_request();
+		if (!s3910_setup()) {
+			s3910_log("s3910: the chip did not come back after the IRIS reset\n");
+			for (;;) {
+				delay(1000000);
+			}
+		}
+		stage_alive = s3910_raw_window("stageC", 2500);
+	}
+	s3910_log("s3910: staged probe done: %s\n", stage_alive ? "AFE alive" : "AFE still frozen");
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
 	/* the bootloader is done; the application firmware is read at Android's pace */
 	read_gap_us = 0;

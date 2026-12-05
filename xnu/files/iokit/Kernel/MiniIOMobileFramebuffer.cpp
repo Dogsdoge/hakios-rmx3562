@@ -664,12 +664,13 @@ hakios_serror_dump(void)
  * already lit and nothing in XNU would set it again.
  */
 static TUNABLE(uint32_t, gPanelReplay, "panel_replay", 1);
-static TUNABLE(uint32_t, gPanelReplayAfter, "panel_replay_after", 2);
 static TUNABLE(uint32_t, gPanelReplayBrightness, "panel_replay_brightness", 0);
 
 extern "C" volatile uint32_t hakios_display_frames = 0;      /* frames displayKick() has put on the panel */
 extern "C" volatile uint32_t hakios_panel_replay_state = 0;  /* 0 not yet, 1 done, 2 failed, 3 running */
-extern "C" volatile uint32_t hakios_s3910_rails_on;          /* hakios.s3910.c: the touch supplies are up */
+extern "C" volatile uint32_t hakios_panel_replay_request = 0; /* hakios.s3910.c asks for a replay */
+extern "C" volatile uint32_t hakios_panel_replay_ack = 0;     /* ... and the request this thread served */
+extern "C" volatile uint32_t hakios_s3910_rails_on;           /* hakios.s3910.c: the touch supplies are up */
 
 static bool
 dsiCommand(volatile uint32_t * dsi, const unsigned char * seq, unsigned len)
@@ -802,11 +803,16 @@ displayKick(void)
 		return;
 	}
 	hakios_display_frames++;
-	if (gPanelReplay && hakios_panel_replay_state == 0 &&
-	    hakios_display_frames >= (gPanelReplayAfter ? gPanelReplayAfter : 1)) {
-		/* this frame carries the panel's re-initialisation; the picture follows below */
-		hakios_panel_replay_state = 3;
-		hakios_panel_replay_state = panelReplayILI7838A(dsi) ? 1 : 2;
+	{
+		const uint32_t request = hakios_panel_replay_request;
+
+		if (gPanelReplay && request != hakios_panel_replay_ack) {
+			/* the touch driver asked for the panel's re-initialisation; this is the only
+			 * thread that writes the DSI, so it is done here and the picture follows below */
+			hakios_panel_replay_state = 3;
+			hakios_panel_replay_state = panelReplayILI7838A(dsi) ? 1 : 2;
+			hakios_panel_replay_ack = request;
+		}
 	}
 	/*
 	 * The LK's own frame trigger (lk2: ddp_path.c ddp_mutex_enable +
