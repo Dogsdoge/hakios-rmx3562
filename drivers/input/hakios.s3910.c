@@ -67,7 +67,6 @@
 
 #define SYNA_CMD_IDENTIFY 0x02
 #define SYNA_CMD_ENABLE_REPORT 0x05
-#define SYNA_CMD_DISABLE_REPORT 0x06
 #define SYNA_CMD_GET_APP_INFO 0x20
 #define SYNA_CMD_GET_TOUCH_REPORT_CONFIG 0x25
 #define SYNA_CMD_SET_TOUCH_REPORT_CONFIG 0x26
@@ -75,7 +74,6 @@
 #define SYNA_CMD_GET_DYNAMIC_CONFIG 0x23
 #define SYNA_CMD_GET_BOOT_INFO 0x10
 #define SYNA_CMD_RUN_APPLICATION_FIRMWARE 0x14
-#define SYNA_CMD_REZERO 0x27
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
@@ -138,8 +136,6 @@ struct syna_tcm {
     char part[17];
     // Application info
     unsigned max_x, max_y, max_objects;
-    unsigned img_rows, img_cols;
-    unsigned build_id;
     unsigned app_status;
     // Dynamic config readback
     unsigned dc_gesture, dc_freq, dc_doze;
@@ -154,18 +150,13 @@ struct syna_tcm {
     // Evidence
     uint32_t messages, reports, bad_marker, bad_padding, bad_continued, too_long;
     uint32_t rpt_touch, rpt_hbp, rpt_log, rpt_other;
+    // THIS42: the raw image (0x13) window's fingerprint: frames, hash, changes, length, unsigned
+    // min/max and the count of nonzero nodes.
+    uint32_t r_frames, r_changes, r_len, r_hash, r_nz, r_min, r_max;
     uint8_t last_header[4];
     // THIS32: the 0x9f report is Synaptics' struct health_info (ten LE16 fields, 20 bytes).
     unsigned h_valid, h_grip_count, h_grip_x, h_grip_y, h_scans, h_base_err;
     unsigned h_freq, h_noise, h_cid, h_shield, h_rst;
-    // THIS37: liveness of the sensor itself. The touch report only says what the firmware decided to
-    // report; the delta (0x12) and raw (0x13) images are what its scan engine measured. They are
-    // enabled after the normal setup, and a hash that changes from frame to frame means the panel's
-    // capacitance is moving under the finger -- the controller and the sensor are alive, and what is
-    // missing is only the report path. A constant hash means nothing is being sensed.
-    uint32_t d_frames, d_changes, d_len, d_hash, d_nz, r_frames;
-    int32_t d_min, d_max;
-    uint32_t r_len, r_hash, r_changes, r_min, r_max, r_nz;
 };
 
 // One message into t->code / t->payload. 0, or a negative error (SYNA_ERR_PROTO: not a message, e.g. the controller is not talking).
@@ -173,9 +164,11 @@ int syna_recv(struct syna_tcm *t);
 // Write a command and collect its response; reports meanwhile are dropped (an identify report answers IDENTIFY). Polls every
 // 15 ms for at most 500 ms.
 int syna_command(struct syna_tcm *t, uint8_t opcode, const uint8_t *payload, unsigned len);
-// After reset: IDENTIFY (application mode required), GET_APP_INFO (size, objects), the touch report configuration (the default one
-// installed when it carries no coordinates), then ENABLE_REPORT for touch reports.
+// After reset: IDENTIFY (application mode required), GET_APP_INFO (size, objects). Returns once the
+// chip is in application mode; syna_config() is the vendor's report configuration.
 int syna_setup(struct syna_tcm *t);
+// The vendor normal-mode writes (dynamic configs, report config, ENABLE_REPORT(0x9f)).
+int syna_config(struct syna_tcm *t);
 // Unpack the touch report in t->payload into t->objects (status 0 = lifted). 0, or SYNA_ERR_CONFIG for an object index out of range.
 int syna_parse_touch(struct syna_tcm *t);
 #endif
@@ -292,62 +285,32 @@ int syna_recv(struct syna_tcm *t)
     }
     t->payload_len = len;
     ++t->messages;
-    if (t->code == SYNA_REPORT_DELTA || t->code == SYNA_REPORT_RAW) {
-        uint32_t hash = 2166136261u, nonzero = 0;
+    if (t->code == SYNA_REPORT_RAW) {
+        uint32_t hash = 2166136261u, nonzero = 0, lo = 65535, hi = 0;
 
         for (unsigned i = 0; i + 1 < len; i += 2) {
             const uint8_t b0 = t->payload[i], b1 = t->payload[i + 1];
+            const uint32_t value = (uint32_t)b0 | ((uint32_t)b1 << 8);
 
             hash = (hash ^ b0) * 16777619u;
             hash = (hash ^ b1) * 16777619u;
-            if (b0 | b1) ++nonzero;
+            if (value) ++nonzero;
+            if (value < lo) lo = value;
+            if (value > hi) hi = value;
         }
         if (len & 1) hash = (hash ^ t->payload[len - 1]) * 16777619u;
-        if (t->code == SYNA_REPORT_DELTA) {
-            // Delta: signed 16-bit differences from the baseline.
-            int32_t lo = 32767, hi = -32768;
-
-            for (unsigned i = 0; i + 1 < len; i += 2) {
-                const int32_t value = (int32_t)(int16_t)(t->payload[i] | (t->payload[i + 1] << 8));
-
-                if (value < lo) lo = value;
-                if (value > hi) hi = value;
-            }
-            ++t->d_frames;
-            if (t->d_frames == 1) {
-                s3910_log("s3910: delta head %02x %02x %02x %02x %02x %02x %02x %02x len=%u\n",
-                    t->payload[0], t->payload[1], t->payload[2], t->payload[3],
-                    t->payload[4], t->payload[5], t->payload[6], t->payload[7], len);
-            }
-            if (t->d_frames > 1 && hash != t->d_hash) ++t->d_changes;
-            t->d_hash = hash;
-            t->d_len = len;
-            t->d_min = lo;
-            t->d_max = hi;
-            t->d_nz = nonzero;
-        } else {
-            // Raw: the baseline the AFE measures, unsigned 16-bit (Android prints ~16,500 here).
-            uint32_t lo = 65535, hi = 0;
-
-            for (unsigned i = 0; i + 1 < len; i += 2) {
-                const uint32_t value = (uint32_t)t->payload[i] | ((uint32_t)t->payload[i + 1] << 8);
-
-                if (value < lo) lo = value;
-                if (value > hi) hi = value;
-            }
-            ++t->r_frames;
-            if (t->r_frames == 1) {
-                s3910_log("s3910: raw head %02x %02x %02x %02x %02x %02x %02x %02x len=%u\n",
-                    t->payload[0], t->payload[1], t->payload[2], t->payload[3],
-                    t->payload[4], t->payload[5], t->payload[6], t->payload[7], len);
-            }
-            if (t->r_frames > 1 && hash != t->r_hash) ++t->r_changes;
-            t->r_hash = hash;
-            t->r_len = len;
-            t->r_min = lo;
-            t->r_max = hi;
-            t->r_nz = nonzero;
+        ++t->r_frames;
+        if (t->r_frames == 1) {
+            s3910_log("s3910: raw head %02x %02x %02x %02x %02x %02x %02x %02x len=%u\n",
+                t->payload[0], t->payload[1], t->payload[2], t->payload[3],
+                t->payload[4], t->payload[5], t->payload[6], t->payload[7], len);
         }
+        if (t->r_frames > 1 && hash != t->r_hash) ++t->r_changes;
+        t->r_hash = hash;
+        t->r_len = len;
+        t->r_min = lo;
+        t->r_max = hi;
+        t->r_nz = nonzero;
     }
     if (t->code == SYNA_REPORT_LOG) s3910_health(t);
     return 0;
@@ -440,9 +403,6 @@ int syna_setup(struct syna_tcm *t)
     t->mode = t->payload[1];
     memcpy(t->part, t->payload + 2, 16);
     t->part[16] = 0;
-    t->build_id = t->payload_len >= 22
-        ? (unsigned)t->payload[18] | (unsigned)t->payload[19] << 8 |
-          (unsigned)t->payload[20] << 16 | (unsigned)t->payload[21] << 24 : 0;
     if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;   // no firmware download here: the S3910 boots from its flash
     if ((r = syna_command(t, SYNA_CMD_GET_APP_INFO, NULL, 0))) return r;
     // Application info: eight LE16 fields, a 16-byte customer config id, then max x, max y, max objects (offsets 32, 34, 36).
@@ -450,12 +410,20 @@ int syna_setup(struct syna_tcm *t)
     t->max_x = le16(t->payload + 32);
     t->max_y = le16(t->payload + 34);
     t->max_objects = le16(t->payload + 36);
-    t->img_rows = le16(t->payload + 40);      // num_of_image_rows: the delta image's geometry
-    t->img_cols = le16(t->payload + 42);
     t->app_status = le16(t->payload + 2);
     if (!t->max_objects) t->max_objects = 10;
     if (t->max_objects > SYNA_MAX_OBJECTS) t->max_objects = SYNA_MAX_OBJECTS;
     if (!t->max_x || !t->max_y) return SYNA_ERR_CONFIG;
+
+    // THIS42: the scan is sampled here, before any of the vendor configuration, so the log says
+    // whether the chip was already not scanning when it reached application mode or whether one
+    // of the writes below stops it. syna_config() is the rest of the vendor setup.
+    return 0;
+}
+
+int syna_config(struct syna_tcm *t)
+{
+    int r;
 
     // THIS34: the vendor probe's order (operate_mode_switch): fingerprint hold, edge/grip and dark
     // zone, charger, smooth/sensitive; then the normal report config, gesture, 60 Hz and the log
@@ -475,24 +443,6 @@ int syna_setup(struct syna_tcm *t)
     syna_dc(t, SYNA_DC_NOISE_LENGTH, 0);
     syna_dc(t, SYNA_DC_LOW_TEMP_ENABLE, 0);
 
-    /*
-     * THIS41: the working UniXNU S3910 driver (OnePlus Pagani/13T) goes through this order
-     * before it reports contacts: disable the HBP raw frames (0x23), disable the touch report,
-     * select on-controller LBP (DC_CONTROL_LBP_HBP=2), install the report configuration, then
-     * ENABLE_REPORT(0x11).  The OnePlus RMX driver enables only the 0x9f log and relies on the
-     * chip's default; doing what the working XNU driver does is the difference being tested.
-     */
-    {
-        const uint8_t hbp = SYNA_REPORT_HBP_TOUCH;
-        const uint8_t touch = SYNA_REPORT_TOUCH;
-
-        (void)syna_command(t, SYNA_CMD_DISABLE_REPORT, &hbp, 1);
-        (void)syna_command(t, SYNA_CMD_DISABLE_REPORT, &touch, 1);
-        syna_dc(t, SYNA_DC_CONTROL_LBP_HBP, 2);
-        (void)syna_get_dynamic(t, SYNA_DC_CONTROL_LBP_HBP, &t->dc_lbp);
-        s3910_log("s3910: LBP select: %u\n", t->dc_lbp);
-    }
-
     if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
         if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
@@ -503,9 +453,8 @@ int syna_setup(struct syna_tcm *t)
     syna_dc(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0);
     syna_dc(t, SYNA_DC_SET_REPORT_FRE, 0);       // the vendor's 60 Hz maps to 0, not 1
 
-    const uint8_t report = SYNA_REPORT_TOUCH;
+    const uint8_t report = SYNA_REPORT_LOG;
     r = syna_command(t, SYNA_CMD_ENABLE_REPORT, &report, 1);
-    s3910_log("s3910: touch report 0x11: %s (%d)\n", r ? "refused" : "enabled", r);
     (void)syna_get_dynamic(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, &t->dc_gesture);
     (void)syna_get_dynamic(t, SYNA_DC_SET_REPORT_FRE, &t->dc_freq);
     (void)syna_get_dynamic(t, SYNA_DC_NO_DOZE, &t->dc_doze);
@@ -518,8 +467,7 @@ int syna_setup(struct syna_tcm *t)
     (void)syna_get_dynamic(t, SYNA_DC_NOISE_LENGTH, &t->dc_noise);
     (void)syna_get_dynamic(t, SYNA_DC_CHARGER_CONNECTED, &t->dc_charger);
     (void)syna_get_dynamic(t, SYNA_DC_LOW_TEMP_ENABLE, &t->dc_lowtemp);
-
-    return 0;      // a refused 0x11 enable is logged; the session still runs to report it
+    return r;
 }
 
 // Bits [offset, offset + bits) of the payload, least significant first, bytes in order.
@@ -1206,10 +1154,23 @@ s3910_setup(void)
 		s3910_setup_failed(error);
 		return false;
 	}
-	s3910_log("s3910: %s, version %u, build %u, mode %u, app status %u, %u x %u, "
-	    "%u objects, image %u x %u, config %u bytes%s\n",
-	    tcm.part, tcm.version, tcm.build_id, tcm.mode, tcm.app_status, tcm.max_x, tcm.max_y,
-	    tcm.max_objects, tcm.img_rows, tcm.img_cols, tcm.config_len,
+	s3910_log("s3910: %s, version %u, mode %u, app status %u, %u x %u, %u objects\n",
+	    tcm.part, tcm.version, tcm.mode, tcm.app_status, tcm.max_x, tcm.max_y,
+	    tcm.max_objects);
+	return true;
+}
+
+/* The vendor configuration, after the pre-config raw window. */
+static bool
+s3910_configure(void)
+{
+	const int error = syna_config(&tcm);
+
+	if (error) {
+		s3910_log("s3910: configure stopped at %d\n", error);
+		return false;
+	}
+	s3910_log("s3910: config %u bytes%s\n", tcm.config_len,
 	    tcm.config_replaced ? " (the default one installed)" : "");
 	s3910_log("s3910: config head %02x %02x %02x %02x %02x %02x %02x %02x\n",
 	    tcm.config[0], tcm.config[1], tcm.config[2], tcm.config[3], tcm.config[4],
@@ -1373,14 +1334,45 @@ static void
 s3910_state(const char *tag, uint32_t seconds)
 {
 	s3910_log("s3910: t=%us %s irq=%s falls=%u rises=%u lows=%u messages=%u bad=%u "
-	    "reports=%u codes touch=%u hbp=%u log=%u other=%u delta=%u dchg=%u dlen=%u dh=%08x "
-	    "dmin=%d dmax=%d dnz=%u raw=%u rchg=%u rlen=%u rh=%08x rmin=%u rmax=%u rnz=%u\n",
+	    "reports=%u codes touch=%u hbp=%u log=%u other=%u\n",
 	    seconds, tag, pin_get(PIN_IRQ) ? "idle" : "asserted",
 	    irq_falls, irq_rises, irq_lows, tcm.messages, tcm.bad_marker, reports,
-	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other,
-	    tcm.d_frames, tcm.d_changes, tcm.d_len, tcm.d_hash, tcm.d_min, tcm.d_max,
-	    tcm.d_nz, tcm.r_frames, tcm.r_changes, tcm.r_len, tcm.r_hash,
-	    tcm.r_min, tcm.r_max, tcm.r_nz);
+	    tcm.rpt_touch, tcm.rpt_hbp, tcm.rpt_log, tcm.rpt_other);
+}
+
+/*
+ * THIS42: one raw-image window, the vendor's debug order (NO_DOZE=1, 20 ms, REPORT_RAW), used
+ * twice: once right after the chip reached application mode and once after the vendor config.
+ * The image's fingerprint says whether the scan is alive on each side of the configuration.
+ */
+static void
+s3910_raw_window(const char *tag, uint32_t ms)
+{
+	const uint8_t raw = SYNA_REPORT_RAW;
+	int enabled;
+	uint64_t end;
+
+	syna_dc(&tcm, SYNA_DC_NO_DOZE, 1);
+	delay(20000);
+	tcm.r_frames = tcm.r_changes = tcm.r_len = tcm.r_hash = tcm.r_nz = 0;
+	tcm.r_min = tcm.r_max = 0;
+	enabled = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &raw, 1);
+	s3910_log("s3910: raw window %s: enable %d\n", tag, enabled);
+	if (!enabled) {
+		end = s3910_bus_now_ms(NULL) + ms;
+		while (s3910_bus_now_ms(NULL) < end) {
+			if (pin_get(PIN_IRQ)) {
+				delay(1000);
+				continue;
+			}
+			if (syna_recv(&tcm)) delay(1000);
+		}
+		s3910_log("s3910: raw window %s: frames=%u hash=%08x chg=%u min=%u max=%u nz=%u\n",
+		    tag, tcm.r_frames, tcm.r_hash, tcm.r_changes,
+		    tcm.r_min, tcm.r_max, tcm.r_nz);
+		(void)syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &raw, 1);
+	}
+	syna_dc(&tcm, SYNA_DC_NO_DOZE, 0);
 }
 
 /* ---- the thread that watches the line ---- */
@@ -1439,6 +1431,11 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
+	s3910_raw_window("pre", 5000);
+	if (!s3910_configure()) {
+		s3910_log("s3910: the vendor configuration failed; the raw image was still sampled\n");
+	}
+	s3910_raw_window("post", 5000);
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
@@ -1471,12 +1468,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		 */
 		while (!pin_get(PIN_IRQ)) {
 			int error;
-			uint64_t now_ms = s3910_bus_now_ms(NULL);
 
-			if (now_ms >= next) {
-				s3910_state("reading", (uint32_t)((now_ms - started) / 1000));
-				next = now_ms + 10000;
-			}
 			irq_lows++;
 			error = syna_recv(&tcm);
 			if (error) {
