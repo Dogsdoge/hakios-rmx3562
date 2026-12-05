@@ -475,6 +475,24 @@ int syna_setup(struct syna_tcm *t)
     syna_dc(t, SYNA_DC_NOISE_LENGTH, 0);
     syna_dc(t, SYNA_DC_LOW_TEMP_ENABLE, 0);
 
+    /*
+     * THIS41: the working UniXNU S3910 driver (OnePlus Pagani/13T) goes through this order
+     * before it reports contacts: disable the HBP raw frames (0x23), disable the touch report,
+     * select on-controller LBP (DC_CONTROL_LBP_HBP=2), install the report configuration, then
+     * ENABLE_REPORT(0x11).  The OnePlus RMX driver enables only the 0x9f log and relies on the
+     * chip's default; doing what the working XNU driver does is the difference being tested.
+     */
+    {
+        const uint8_t hbp = SYNA_REPORT_HBP_TOUCH;
+        const uint8_t touch = SYNA_REPORT_TOUCH;
+
+        (void)syna_command(t, SYNA_CMD_DISABLE_REPORT, &hbp, 1);
+        (void)syna_command(t, SYNA_CMD_DISABLE_REPORT, &touch, 1);
+        syna_dc(t, SYNA_DC_CONTROL_LBP_HBP, 2);
+        (void)syna_get_dynamic(t, SYNA_DC_CONTROL_LBP_HBP, &t->dc_lbp);
+        s3910_log("s3910: LBP select: %u\n", t->dc_lbp);
+    }
+
     if (syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kNormalConfig, sizeof kNormalConfig)) {
         t->config_replaced = 1;
         if ((r = syna_command(t, SYNA_CMD_SET_TOUCH_REPORT_CONFIG, kDefaultConfig, sizeof kDefaultConfig))) return r;
@@ -485,8 +503,9 @@ int syna_setup(struct syna_tcm *t)
     syna_dc(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, 0);
     syna_dc(t, SYNA_DC_SET_REPORT_FRE, 0);       // the vendor's 60 Hz maps to 0, not 1
 
-    const uint8_t report = SYNA_REPORT_LOG;
+    const uint8_t report = SYNA_REPORT_TOUCH;
     r = syna_command(t, SYNA_CMD_ENABLE_REPORT, &report, 1);
+    s3910_log("s3910: touch report 0x11: %s (%d)\n", r ? "refused" : "enabled", r);
     (void)syna_get_dynamic(t, SYNA_DC_IN_WAKEUP_GESTURE_MODE, &t->dc_gesture);
     (void)syna_get_dynamic(t, SYNA_DC_SET_REPORT_FRE, &t->dc_freq);
     (void)syna_get_dynamic(t, SYNA_DC_NO_DOZE, &t->dc_doze);
@@ -500,7 +519,7 @@ int syna_setup(struct syna_tcm *t)
     (void)syna_get_dynamic(t, SYNA_DC_CHARGER_CONNECTED, &t->dc_charger);
     (void)syna_get_dynamic(t, SYNA_DC_LOW_TEMP_ENABLE, &t->dc_lowtemp);
 
-    return r;
+    return 0;      // a refused 0x11 enable is logged; the session still runs to report it
 }
 
 // Bits [offset, offset + bits) of the payload, least significant first, bytes in order.
@@ -1367,70 +1386,6 @@ s3910_state(const char *tag, uint32_t seconds)
 /* ---- the thread that watches the line ---- */
 
 /*
- * THIS40: THIS39 showed the raw image real but frozen -- every mutual node 0x3000 (12288),
- * every self-cap node 0, while Android reads about 16,500 with noise. Sweep the few dynamic
- * configs that can gate the scan, one six-second window each, and print the raw image's
- * fingerprint after every window. If none of them moves it, the gate is not a run-time config.
- */
-static void
-s3910_raw_summary(uint32_t phase)
-{
-	s3910_log("s3910: probe %u: raw frames=%u hash=%08x chg=%u min=%u max=%u nz=%u\n",
-	    phase, tcm.r_frames, tcm.r_hash, tcm.r_changes,
-	    tcm.r_min, tcm.r_max, tcm.r_nz);
-	tcm.r_frames = tcm.r_changes = tcm.r_len = tcm.r_hash = tcm.r_nz = 0;
-	tcm.r_min = tcm.r_max = 0;
-}
-
-static void
-s3910_probe_step(uint32_t *phase, uint64_t *off)
-{
-	const uint8_t raw = SYNA_REPORT_RAW;
-
-	s3910_raw_summary(*phase);
-	switch (*phase) {
-	case 0:
-		(void)syna_command(&tcm, SYNA_CMD_REZERO, NULL, 0);
-		s3910_log("s3910: probe 1: rezero\n");
-		break;
-
-	case 1:
-		syna_dc(&tcm, 0x02, 1);         /* DC_DISABLE_NOISE_MITIGATION */
-		s3910_log("s3910: probe 2: noise mitigation off\n");
-		break;
-
-	case 2:
-		syna_dc(&tcm, 0x03, 1);         /* DC_INHIBIT_FREQUENCY_SHIFT */
-		s3910_log("s3910: probe 3: frequency shift inhibited\n");
-		break;
-
-	case 3:
-		syna_dc(&tcm, 0x07, 1);         /* DC_NO_BASELINE_RELAXATION */
-		s3910_log("s3910: probe 4: baseline relaxation off\n");
-		break;
-
-	case 4:
-		syna_dc(&tcm, 0x05, 0);         /* DC_DISABLE_HSYNC */
-		s3910_log("s3910: probe 5: hsync enabled\n");
-		break;
-
-	case 5:
-		syna_dc(&tcm, 0xd2, 1);         /* DC_FREQUENCE_HOPPING */
-		s3910_log("s3910: probe 6: frequency hop 1\n");
-		break;
-
-	default:
-		(void)syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &raw, 1);
-		s3910_log("s3910: probe done; raw disabled, no-doze stays 1\n");
-		*phase = 99;
-		*off = s3910_bus_now_ms(NULL) + 6000;
-		return;
-	}
-	(*phase)++;
-	*off = s3910_bus_now_ms(NULL) + 6000;
-}
-
-/*
  * Not from interrupt context: hakios_touch_post() takes a lock and wakes the reader, and the header
  * says so. That is one of the reasons this is a thread and not an interrupt handler -- the other is
  * that the protocol itself is polled (syna_recv reads when asked, nothing pushes).
@@ -1440,8 +1395,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
-	uint64_t started, next, probe_off = 0;
-	uint32_t probe_phase = 0;
+	uint64_t started, next;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
@@ -1485,28 +1439,6 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
-
-	/*
-	 * THIS40: THIS39 got the raw image (0x13): real report, but frozen -- mutual 0x3000 (12288),
-	 * self-cap 0, hash never changing, while Android's same chip reads ~16,500 with noise. Turn
-	 * doze off (the vendor does DC_NO_DOZE=1 before any image read), enable the raw report, and
-	 * sweep the run-time configs that could gate the scan; no-doze then stays 1 for the rest of
-	 * the session, so a chip whose sensor does see fingers can still report touches.
-	 */
-	syna_dc(&tcm, SYNA_DC_NO_DOZE, 1);
-	delay(20000);
-	{
-		unsigned no_doze = 0;
-		const uint8_t raw = SYNA_REPORT_RAW;
-		int rr;
-
-		(void)syna_get_dynamic(&tcm, SYNA_DC_NO_DOZE, &no_doze);
-		rr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &raw, 1);
-		s3910_log("s3910: no-doze=%u, raw report 0x13: %s (%d), image %u x %u\n",
-		    no_doze, rr ? "refused" : "enabled", rr, tcm.img_rows, tcm.img_cols);
-		probe_phase = 0;
-		probe_off = s3910_bus_now_ms(NULL) + 6000;
-	}
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
 	for (;;) {
@@ -1527,9 +1459,6 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
 				}
-				if (probe_phase < 99 && now_ms >= probe_off) {
-					s3910_probe_step(&probe_phase, &probe_off);
-				}
 
 			}
 			delay(poll_us);
@@ -1547,9 +1476,6 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 			if (now_ms >= next) {
 				s3910_state("reading", (uint32_t)((now_ms - started) / 1000));
 				next = now_ms + 10000;
-			}
-			if (probe_phase < 99 && now_ms >= probe_off) {
-				s3910_probe_step(&probe_phase, &probe_off);
 			}
 			irq_lows++;
 			error = syna_recv(&tcm);
