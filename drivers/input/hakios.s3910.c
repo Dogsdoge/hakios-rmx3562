@@ -391,15 +391,11 @@ int syna_setup(struct syna_tcm *t)
     // resets is GET_BOOT_INFO; because the cached mode is still 0 it then runs the application
     // firmware (0x14) and reads the boot info once more, then the default report config. Our old
     // setup sent IDENTIFY first, which is not what a cold boot does.
-    /*
-     * THIS44: the mainline S3908 driver's minimal start -- one reset, RUN_APPLICATION_FIRMWARE
-     * as the very first command, then the identify and the application info. No GET_BOOT_INFO
-     * before or after, no GET_TOUCH_REPORT_CONFIG first, and no second reset. The Android vendor
-     * sequence (which this driver followed) does all of those; the raw image is frozen either
-     * way, so this tests whether the early sequence itself is what keeps the scan off.
-     */
+    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
     (void)syna_command(t, SYNA_CMD_RUN_APPLICATION_FIRMWARE, NULL, 0);
     t->bus.sleep_ms(t->bus.ctx, 100);
+    (void)syna_command(t, SYNA_CMD_GET_BOOT_INFO, NULL, 0);
+    if ((r = read_config(t))) return r;
 
     r = syna_command(t, SYNA_CMD_IDENTIFY, NULL, 0);
     if (r) return r;
@@ -1025,7 +1021,15 @@ spi_by_hand(const uint8_t *tx, uint8_t *rx, uint32_t length, uint32_t gap_us)
  * select can be held low across two FIFO loads, which this controller's FIFO mode does not offer.
  * Until then every read stays by hand at READ_GAP_US.
  */
-#define READ_GAP_US     20
+/*
+ * THIS45: this was a fixed 20 us between read bytes, the ROM bootloader's requirement. The
+ * application firmware is read by Android at 5 MHz (about 0.2 us a byte); with 20 us the host is
+ * more than a hundred times slower and a 1256-byte raw frame takes 25 ms. The gap is a variable
+ * now: the bootloader phase keeps 20 us, and the thread drops it to 0 once the chip is in
+ * application mode, so the app's reports are drained at the speed Android does.
+ */
+static uint32_t read_gap_us = 20;
+#define READ_GAP_US     read_gap_us
 
 /* ---- the bus the protocol runs on (SynaTcm.h: struct syna_bus) ---- */
 
@@ -1140,7 +1144,8 @@ s3910_setup(void)
 	s3910_rails_on();
 	pins_init();
 	pins_to_gpio();                 /* the pins idle before the controller takes them */
-	s3910_reset();          /* THIS44: one reset, as the mainline S3908 driver does */
+	s3910_reset();
+	s3910_reset();          /* the vendor probe resets in power_control and again in get_chip_info */
 	s3910_log("s3910: after reset irq=%d rst=%d\n", pin_get(PIN_IRQ), pin_get(PIN_RST));
 	pins_to_spi();
 	spi_setup();
@@ -1435,6 +1440,9 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
+	/* the bootloader is done; the application firmware is read at Android's pace */
+	read_gap_us = 0;
+	s3910_log("s3910: application read gap %u us\n", read_gap_us);
 	s3910_raw_window("pre", 5000);
 	if (!s3910_configure()) {
 		s3910_log("s3910: the vendor configuration failed; the raw image was still sampled\n");
