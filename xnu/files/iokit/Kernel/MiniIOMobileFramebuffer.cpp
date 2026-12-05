@@ -69,6 +69,7 @@ hakios_core_mhz(int *cpu)
 }
 
 #include "MiniIOSurface.h"
+#include "ili7838a_init.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" void hakios_keep(const char * format, ...) __printflike(1, 2);
@@ -644,6 +645,148 @@ hakios_serror_dump(void)
 	}
 }
 
+/*
+ * THIS49: the panel's initialisation, sent a second time while the touch chip's
+ * supplies are up and frames are going to the panel.
+ *
+ * Android does this: its panel driver takes the panel over from the bootloader
+ * (jdi_prepare(): LCD reset, pw-reset, then the whole jdi_panel_init() table) and
+ * only after that does mtk_panel_tch_rst() reset the touch chip. This port's LK
+ * ran the same table while the touch supplies were still off, and the S3910 has
+ * answered every command since while converting nothing -- the symptom of a
+ * missing display reference (the on-cell sensor's VCOM/HSYNC only exist while
+ * the DDIC is running).
+ *
+ * The table is the Android driver's own (ili7838a_init.h); it goes out through
+ * the DSI host's command queue the way the LK and the vendor kernel send panel
+ * commands (DCS 0x05/0x15/0x39 or generic 0x03/0x13/0x29, long packets above two
+ * bytes, HS transmission). Brightness (0x51/0x53) is left alone: the panel is
+ * already lit and nothing in XNU would set it again.
+ */
+static TUNABLE(uint32_t, gPanelReplay, "panel_replay", 1);
+static TUNABLE(uint32_t, gPanelReplayAfter, "panel_replay_after", 4);
+static TUNABLE(uint32_t, gPanelReplayBrightness, "panel_replay_brightness", 0);
+
+extern "C" volatile uint32_t hakios_display_frames = 0;      /* frames displayKick() has put on the panel */
+extern "C" volatile uint32_t hakios_panel_replay_state = 0;  /* 0 not yet, 1 done, 2 failed, 3 running */
+extern "C" volatile uint32_t hakios_s3910_rails_on;          /* hakios.s3910.c: the touch supplies are up */
+
+static bool
+dsiCommand(volatile uint32_t * dsi, const unsigned char * seq, unsigned len)
+{
+	uint32_t config, header;
+	unsigned i, words;
+
+	if (len == 0) {
+		return false;
+	}
+	/* DSI_INTSTA's BUSY bit: the command before this one has to have left the line. */
+	for (i = 0; i < 20000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+		delay(10);
+	}
+	if (i == 20000) {
+		return false;
+	}
+
+	config = (len > 2 ? 2u : 0u) | 0x08u;   /* long packet if more than two bytes; HS transmission */
+	if (len > 2) {
+		words = 1 + (len + 3) / 4;
+		header = ((uint32_t)len << 16) |
+		    ((uint32_t)(seq[0] < 0xb0 ? 0x39 : 0x29) << 8) | config;
+		for (unsigned w = 0; w + 1 < words; w++) {
+			uint32_t value = 0;
+
+			for (unsigned b = 0; b < 4; b++) {
+				const unsigned at = w * 4 + b;
+
+				if (at < len) {
+					value |= (uint32_t)seq[at] << (8 * b);
+				}
+			}
+			dsi[0xd00 / 4 + 1 + w] = value;
+		}
+	} else {
+		uint32_t type;
+
+		words = 1;
+		if (len == 2) {
+			type = seq[0] < 0xb0 ? 0x15 : 0x13;
+		} else {
+			type = seq[0] < 0xb0 ? 0x05 : 0x03;
+		}
+		header = ((uint32_t)type << 8) | config | ((uint32_t)seq[0] << 16);
+		if (len == 2) {
+			header |= (uint32_t)seq[1] << 24;
+		}
+	}
+	dsi[0xd00 / 4] = header;
+	dsi[0x060 / 4] = words | 0x8000;
+	dsi[0x000 / 4] = 0;
+	dsi[0x000 / 4] = 1;
+	__builtin_arm_dsb(0xf);
+	for (i = 0; i < 20000 && (dsi[0x00c / 4] & 0x80000000u) != 0; i++) {
+		delay(10);
+	}
+	return i < 20000;
+}
+
+static bool
+panelReplayILI7838A(volatile uint32_t * dsi)
+{
+	unsigned at = 0, sent = 0, skipped = 0, wait;
+	uint64_t began = mach_absolute_time();
+
+	/* the touch supplies are the point of the exercise: without them the panel's
+	 * second init has no live on-cell sensor to set up, which is what Android
+	 * avoids by powering the rails before its own panel init. */
+	for (wait = 0; wait < 1000 && hakios_s3910_rails_on == 0; wait++) {
+		delay(10000);
+	}
+	IOLog("MiniIOMobileFramebuffer: panel replay: touch rails %s after %u ms, %u frame(s) shown\n",
+	    hakios_s3910_rails_on ? "up" : "still off", wait * 10, (unsigned)hakios_display_frames);
+
+	while (at < ILI7838A_INIT_BYTES) {
+		unsigned len = ili7838a_init[at++];
+
+		if (len == 0xff) {                       /* not a command: a delay in ms, little endian */
+			unsigned ms;
+
+			if (at + 2 > ILI7838A_INIT_BYTES) {
+				break;
+			}
+			ms = ili7838a_init[at] | ((unsigned)ili7838a_init[at + 1] << 8);
+			at += 2;
+			delay(ms * 1000);
+			continue;
+		}
+		if (len == 0 || at + len > ILI7838A_INIT_BYTES) {
+			break;
+		}
+		/* 0x51/0x53 are the picture's brightness; the panel is already lit and
+		 * nothing in XNU sets them again after this. Leave them out unless asked. */
+		if (!gPanelReplayBrightness && (ili7838a_init[at] == 0x51 || ili7838a_init[at] == 0x53)) {
+			skipped++;
+			at += len;
+			continue;
+		}
+		if (!dsiCommand(dsi, &ili7838a_init[at], len)) {
+			IOLog("MiniIOMobileFramebuffer: panel replay: command %#x (%u bytes) after %u commands did not go out\n",
+			    ili7838a_init[at], len, sent);
+			return false;
+		}
+		sent++;
+		at += len;
+	}
+	{
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		IOLog("MiniIOMobileFramebuffer: panel replay: %u commands (%u bytes read), %u brightness commands skipped, %llu ms\n",
+		    sent, at, skipped, (unsigned long long)(ns / 1000000));
+	}
+	return true;
+}
+
 static void
 displayKick(void)
 {
@@ -657,6 +800,13 @@ displayKick(void)
 	}
 	if (mutex0 == NULL || dsi == NULL) {
 		return;
+	}
+	hakios_display_frames++;
+	if (gPanelReplay && hakios_panel_replay_state == 0 &&
+	    hakios_display_frames >= (gPanelReplayAfter ? gPanelReplayAfter : 1)) {
+		/* this frame carries the panel's re-initialisation; the picture follows below */
+		hakios_panel_replay_state = 3;
+		hakios_panel_replay_state = panelReplayILI7838A(dsi) ? 1 : 2;
 	}
 	/*
 	 * The LK's own frame trigger (lk2: ddp_path.c ddp_mutex_enable +

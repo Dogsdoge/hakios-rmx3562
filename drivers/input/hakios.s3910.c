@@ -43,6 +43,17 @@
 #include <sys/hakios.pmif.h>
 #include <sys/systm.h>
 
+/*
+ * THIS49: the framebuffer driver re-sends the panel's init once frames are going
+ * (MiniIOMobileFramebuffer.cpp), which is the display reference Android has and
+ * this port did not: Android initialises the panel on live touch supplies and only
+ * then resets the chip. The reset below waits for that replay; the flag tells the
+ * framebuffer driver the supplies are up before it sends anything.
+ */
+extern volatile uint32_t hakios_display_frames;
+extern volatile uint32_t hakios_panel_replay_state;     /* 0 not yet, 1 done, 2 failed, 3 running */
+volatile uint32_t hakios_s3910_rails_on;                /* read by MiniIOMobileFramebuffer.cpp */
+
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Synaptics TouchComm (generation 1) host protocol for the S3910 ("syna,s3910") as linux-sm8450-mainline 568f678 runs it on
 // sm8475-realme-senna-b (drivers/input/touchscreen/synaptics_tcm_spi.c). Written from the protocol that driver documents; no code
@@ -1522,17 +1533,24 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
+	uint32_t replay_wait_ms = 30000;
+	uint32_t panel_replay = 1;
 	uint64_t started, next;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_setup_delay_ms", &setup_delay_ms, sizeof(setup_delay_ms));
+	PE_parse_boot_argn("touch_replay_wait_ms", &replay_wait_ms, sizeof(replay_wait_ms));
+	PE_parse_boot_argn("panel_replay", &panel_replay, sizeof(panel_replay));
 	PE_parse_boot_argn("fbfit", &fit, sizeof(fit));
 	if (poll_us < 10 || poll_us > 100000) {
 		poll_us = 50;
 	}
 	if (setup_delay_ms > 60000) {
 		setup_delay_ms = 60000;
+	}
+	if (replay_wait_ms > 120000) {
+		replay_wait_ms = 120000;
 	}
 
 	spi = ml_io_map(SPI2_PHYS, SPI2_SIZE);
@@ -1545,15 +1563,32 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	/*
-	 * THIS30: the Android driver runs its normal mode after the display is up (its log shows
-	 * normal mode at 7.5 s and 12.2 s, after panel probe). This thread starts about 0.2 s into
-	 * the kernel, so it was configuring the chip before backboardd had even opened the panel.
-	 * Give the display time to come up; the boot arg makes the delay tunable without a rebuild.
+	 * THIS49: the supplies come up first, and the reset waits for the framebuffer
+	 * driver's panel replay (see the top of this file). Without that boot arg this
+	 * is the delay THIS30 introduced, for a display that is up before the chip.
 	 */
-	if (setup_delay_ms) {
-		s3910_log("s3910: waiting %u ms for the display before bringing the chip up\n",
-		    setup_delay_ms);
-		delay(setup_delay_ms * 1000);
+	s3910_rails_on();
+	hakios_s3910_rails_on = 1;
+	if (panel_replay) {
+		const uint64_t deadline = s3910_bus_now_ms(NULL) + replay_wait_ms;
+		uint32_t waited = 0;
+
+		s3910_log("s3910: rails up; waiting up to %u ms for the display's panel replay before the reset\n",
+		    replay_wait_ms);
+		while ((hakios_panel_replay_state == 0 || hakios_panel_replay_state == 3) &&
+		    s3910_bus_now_ms(NULL) < deadline) {
+			delay(10000);
+			waited += 10;
+		}
+		s3910_log("s3910: panel replay %s after %u ms (state %u, %u display frames)\n",
+		    hakios_panel_replay_state == 1 ? "done" : hakios_panel_replay_state == 2 ? "failed" : "not seen",
+		    waited, hakios_panel_replay_state, hakios_display_frames);
+	} else {
+		if (setup_delay_ms) {
+			s3910_log("s3910: waiting %u ms for the display before bringing the chip up\n",
+			    setup_delay_ms);
+			delay(setup_delay_ms * 1000);
+		}
 	}
 	if (!s3910_setup()) {
 		s3910_log("s3910: the chip did not come up; the touch screen stays silent\n");
