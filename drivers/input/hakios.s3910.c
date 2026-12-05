@@ -1077,6 +1077,9 @@ spi_fifo_chunk(const uint8_t *tx, uint8_t *rx, uint32_t length)
 	/* clear the previous burst's DONE and FIFO state; CS0 is a GPIO and stays where it is */
 	wr(spi, SPI_CMD, SPI_CMD_RST);
 	wr(spi, SPI_CMD, 0);
+	/* mt6983-compatible SPI is an IPM design: reads are full duplex with the 0xff we shift out on
+	 * MOSI, so HALF_DUPLEX_EN (CFG3 bit 3) must be clear; mtk_spi_prepare_transfer() does this. */
+	wr(spi, 0x40, rd(spi, 0x40) & ~(1u << 3));
 	wr(spi, SPI_CMD, SPI_MODE_BITS | SPI_CMD_TXMSBF | SPI_CMD_RXMSBF);
 	wr(spi, SPI_CFG1, ((length - 1) << 16) | ((SPI_TICKS - 1) << 0));
 	for (uint32_t word = 0; word < words; word++) {
