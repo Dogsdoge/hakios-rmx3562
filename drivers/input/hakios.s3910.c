@@ -75,6 +75,7 @@
 #define SYNA_CMD_GET_DYNAMIC_CONFIG 0x23
 #define SYNA_CMD_GET_BOOT_INFO 0x10
 #define SYNA_CMD_RUN_APPLICATION_FIRMWARE 0x14
+#define SYNA_CMD_REZERO 0x27
 #define SYNA_DC_IN_WAKEUP_GESTURE_MODE 0x09
 #define SYNA_DC_SET_REPORT_FRE 0xe6
 #define SYNA_DC_NO_DOZE 0x01
@@ -138,6 +139,7 @@ struct syna_tcm {
     // Application info
     unsigned max_x, max_y, max_objects;
     unsigned img_rows, img_cols;
+    unsigned build_id;
     unsigned app_status;
     // Dynamic config readback
     unsigned dc_gesture, dc_freq, dc_doze;
@@ -438,6 +440,9 @@ int syna_setup(struct syna_tcm *t)
     t->mode = t->payload[1];
     memcpy(t->part, t->payload + 2, 16);
     t->part[16] = 0;
+    t->build_id = t->payload_len >= 22
+        ? (unsigned)t->payload[18] | (unsigned)t->payload[19] << 8 |
+          (unsigned)t->payload[20] << 16 | (unsigned)t->payload[21] << 24 : 0;
     if (t->mode != SYNA_MODE_APPLICATION) return SYNA_ERR_MODE;   // no firmware download here: the S3910 boots from its flash
     if ((r = syna_command(t, SYNA_CMD_GET_APP_INFO, NULL, 0))) return r;
     // Application info: eight LE16 fields, a 16-byte customer config id, then max x, max y, max objects (offsets 32, 34, 36).
@@ -1182,9 +1187,9 @@ s3910_setup(void)
 		s3910_setup_failed(error);
 		return false;
 	}
-	s3910_log("s3910: %s, version %u, mode %u, app status %u, %u x %u, %u objects, "
-	    "image %u x %u, config %u bytes%s\n",
-	    tcm.part, tcm.version, tcm.mode, tcm.app_status, tcm.max_x, tcm.max_y,
+	s3910_log("s3910: %s, version %u, build %u, mode %u, app status %u, %u x %u, "
+	    "%u objects, image %u x %u, config %u bytes%s\n",
+	    tcm.part, tcm.version, tcm.build_id, tcm.mode, tcm.app_status, tcm.max_x, tcm.max_y,
 	    tcm.max_objects, tcm.img_rows, tcm.img_cols, tcm.config_len,
 	    tcm.config_replaced ? " (the default one installed)" : "");
 	s3910_log("s3910: config head %02x %02x %02x %02x %02x %02x %02x %02x\n",
@@ -1362,31 +1367,67 @@ s3910_state(const char *tag, uint32_t seconds)
 /* ---- the thread that watches the line ---- */
 
 /*
- * THIS39: one probe window at a time. Phase 0 is the raw image -- what the AFE measures, the
- * baseline Android prints as ~16,500 counts. Phase 1 is the delta image, the same picture minus
- * that baseline. Each is on for ten seconds, then the next; after that both reports are put away
- * and the touch path is left alone, with no-doze still 1 for the rest of the session.
+ * THIS40: THIS39 showed the raw image real but frozen -- every mutual node 0x3000 (12288),
+ * every self-cap node 0, while Android reads about 16,500 with noise. Sweep the few dynamic
+ * configs that can gate the scan, one six-second window each, and print the raw image's
+ * fingerprint after every window. If none of them moves it, the gate is not a run-time config.
  */
+static void
+s3910_raw_summary(uint32_t phase)
+{
+	s3910_log("s3910: probe %u: raw frames=%u hash=%08x chg=%u min=%u max=%u nz=%u\n",
+	    phase, tcm.r_frames, tcm.r_hash, tcm.r_changes,
+	    tcm.r_min, tcm.r_max, tcm.r_nz);
+	tcm.r_frames = tcm.r_changes = tcm.r_len = tcm.r_hash = tcm.r_nz = 0;
+	tcm.r_min = tcm.r_max = 0;
+}
+
 static void
 s3910_probe_step(uint32_t *phase, uint64_t *off)
 {
 	const uint8_t raw = SYNA_REPORT_RAW;
-	const uint8_t delta = SYNA_REPORT_DELTA;
 
-	if (*phase == 0) {
-		const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &raw, 1);
-		const int dr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &delta, 1);
+	s3910_raw_summary(*phase);
+	switch (*phase) {
+	case 0:
+		(void)syna_command(&tcm, SYNA_CMD_REZERO, NULL, 0);
+		s3910_log("s3910: probe 1: rezero\n");
+		break;
 
-		s3910_log("s3910: raw report 0x13: disabled (%d); delta report 0x12: %s (%d)\n",
-		    rr, dr ? "refused" : "enabled", dr);
-		*phase = dr == 0 ? 1 : 2;
-	} else if (*phase == 1) {
-		const int rr = syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &delta, 1);
+	case 1:
+		syna_dc(&tcm, 0x02, 1);         /* DC_DISABLE_NOISE_MITIGATION */
+		s3910_log("s3910: probe 2: noise mitigation off\n");
+		break;
 
-		s3910_log("s3910: delta report 0x12: disabled (%d), no-doze stays 1\n", rr);
-		*phase = 2;
+	case 2:
+		syna_dc(&tcm, 0x03, 1);         /* DC_INHIBIT_FREQUENCY_SHIFT */
+		s3910_log("s3910: probe 3: frequency shift inhibited\n");
+		break;
+
+	case 3:
+		syna_dc(&tcm, 0x07, 1);         /* DC_NO_BASELINE_RELAXATION */
+		s3910_log("s3910: probe 4: baseline relaxation off\n");
+		break;
+
+	case 4:
+		syna_dc(&tcm, 0x05, 0);         /* DC_DISABLE_HSYNC */
+		s3910_log("s3910: probe 5: hsync enabled\n");
+		break;
+
+	case 5:
+		syna_dc(&tcm, 0xd2, 1);         /* DC_FREQUENCE_HOPPING */
+		s3910_log("s3910: probe 6: frequency hop 1\n");
+		break;
+
+	default:
+		(void)syna_command(&tcm, SYNA_CMD_DISABLE_REPORT, &raw, 1);
+		s3910_log("s3910: probe done; raw disabled, no-doze stays 1\n");
+		*phase = 99;
+		*off = s3910_bus_now_ms(NULL) + 6000;
+		return;
 	}
-	*off = s3910_bus_now_ms(NULL) + 10000;
+	(*phase)++;
+	*off = s3910_bus_now_ms(NULL) + 6000;
 }
 
 /*
@@ -1400,7 +1441,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t poll_us = 50;
 	uint32_t setup_delay_ms = 10000;
 	uint64_t started, next, probe_off = 0;
-	uint32_t probe_phase = 2;
+	uint32_t probe_phase = 0;
 
 	s3910_log("s3910: thread start\n");
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
@@ -1446,13 +1487,11 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 	s3910_log("s3910: the interrupt line is sampled every %u us\n", poll_us);
 
 	/*
-	 * THIS39: THIS38 left doze and still got a 1256-byte delta image of zeros while Android's
-	 * same chip reads delta values of -5..+5 and raw/baseline values of about 16,500. Read both
-	 * images here: raw says whether the AFE is converting at all, delta says whether the baseline
-	 * subtraction works. The vendor leaves doze first (DC_NO_DOZE=1, 20 ms) and so do we; no-doze
-	 * then stays 1 for the rest of the session, which is the other half of the test: with the
-	 * application firmware really running (0x14), a chip that may not doze should report touches
-	 * if the sensor sees them.
+	 * THIS40: THIS39 got the raw image (0x13): real report, but frozen -- mutual 0x3000 (12288),
+	 * self-cap 0, hash never changing, while Android's same chip reads ~16,500 with noise. Turn
+	 * doze off (the vendor does DC_NO_DOZE=1 before any image read), enable the raw report, and
+	 * sweep the run-time configs that could gate the scan; no-doze then stays 1 for the rest of
+	 * the session, so a chip whose sensor does see fingers can still report touches.
 	 */
 	syna_dc(&tcm, SYNA_DC_NO_DOZE, 1);
 	delay(20000);
@@ -1465,8 +1504,8 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 		rr = syna_command(&tcm, SYNA_CMD_ENABLE_REPORT, &raw, 1);
 		s3910_log("s3910: no-doze=%u, raw report 0x13: %s (%d), image %u x %u\n",
 		    no_doze, rr ? "refused" : "enabled", rr, tcm.img_rows, tcm.img_cols);
-		probe_phase = 0;              // phase 0 tries the delta image even if raw was refused
-		probe_off = s3910_bus_now_ms(NULL) + 10000;
+		probe_phase = 0;
+		probe_off = s3910_bus_now_ms(NULL) + 6000;
 	}
 	started = s3910_bus_now_ms(NULL);
 	next = started + 10000;
@@ -1488,7 +1527,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 					s3910_state("waiting", (uint32_t)((now_ms - started) / 1000));
 					next = now_ms + 10000;
 				}
-				if (probe_phase < 2 && now_ms >= probe_off) {
+				if (probe_phase < 99 && now_ms >= probe_off) {
 					s3910_probe_step(&probe_phase, &probe_off);
 				}
 
@@ -1509,7 +1548,7 @@ s3910_thread(__unused void *parameter, __unused wait_result_t result)
 				s3910_state("reading", (uint32_t)((now_ms - started) / 1000));
 				next = now_ms + 10000;
 			}
-			if (probe_phase < 2 && now_ms >= probe_off) {
+			if (probe_phase < 99 && now_ms >= probe_off) {
 				s3910_probe_step(&probe_phase, &probe_off);
 			}
 			irq_lows++;
